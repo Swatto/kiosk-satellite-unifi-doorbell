@@ -18,7 +18,7 @@ def run(*args):
     subprocess.run(list(args), check=True, cwd=ROOT)
 
 manifest = json.loads((ROOT / 'kiosk-satellite-plugin.json').read_text())
-assert manifest['author'] == 'Mark Andrew'
+assert manifest['author'] == 'Swatto (based on Mark Andrew)' and manifest['license'] == 'Apache-2.0'
 assert manifest['icon'] == 'icon.png', 'Icon paths are relative to assets/'
 icon = (ROOT / 'assets' / manifest['icon']).read_bytes()
 assert icon[:8] == b'\x89PNG\r\n\x1a\n' and icon[12:16] == b'IHDR'
@@ -41,7 +41,13 @@ mic_source = next(s for s in manifest['settings'] if s['key'] == 'talkMicSource'
 assert mic_source['default'] == 'Voice communication' and mic_source['options'] == ['Voice communication', 'Microphone (raw)']
 assert next(s for s in manifest['settings'] if s['key'] == 'metricsEnabled')['default'] is False
 assert [command['id'] for command in manifest['commands']] == ['show', 'hide'], 'Remote open/close; retained show ID preserves host visibility choices'
-assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell'
+assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell (Swatto fork)'
+readme = (ROOT / 'README.md').read_text()
+install_docs = readme.split('## Install and update', 1)[1].split('## Set up', 1)[0]
+assert 'https://github.com/Swatto/kiosk-satellite-unifi-doorbell/releases' in install_docs
+assert 'https://github.com/Swatto/kiosk-satellite-unifi-doorbell`' in install_docs
+assert 'mark-andrew/kiosk-satellite-unifi-doorbell' not in install_docs, 'Install instructions must target this fork'
+assert 'https://github.com/mark-andrew/kiosk-satellite-unifi-doorbell' in readme.split('## License and acknowledgements', 1)[1]
 assert manifest['commands'][0]['title'] == 'Open Protect doorbell'
 assert manifest['minAndroidSdk'] == 26, 'AudioFocusRequest requires Android 8/API 26'
 # Source-level regression guards only: Android rendering is a separate device test.
