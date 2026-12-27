@@ -29,6 +29,7 @@ public final class AndroidIntegrationTest extends Instrumentation {
     private Bundle args;
     private int controlPort;
     private int checks;
+    private final StringBuilder soakSamples = new StringBuilder();
     private TestActivity activity;
     private final Host host = new Host();
     private ProtectPlugin plugin;
@@ -47,11 +48,11 @@ public final class AndroidIntegrationTest extends Instrumentation {
             activity = (TestActivity) startActivitySync(intent);
             syntheticTalkEncoder();
             runScenario();
-            result.putString("stream", "\nPASS_ANDROID_INTEGRATION: " + checks + " assertions\n");
+            result.putString("stream", "\nPASS_ANDROID_INTEGRATION: " + checks + " assertions\n" + soakSamples);
             code = Activity.RESULT_OK;
         } catch (Throwable failure) {
             StringWriter trace = new StringWriter(); failure.printStackTrace(new PrintWriter(trace));
-            result.putString("stream", "\nFAIL_ANDROID_INTEGRATION\n" + trace);
+            result.putString("stream", "\nFAIL_ANDROID_INTEGRATION\n" + soakSamples + trace);
         } finally {
             try {
                 if (plugin != null) { plugin.execute("hide", Collections.emptyMap()); plugin.stop(); }
@@ -223,7 +224,9 @@ public final class AndroidIntegrationTest extends Instrumentation {
         double failed = host.metric("playback_failed"), cancelled = host.metric("playback_cancelled");
         double retries = host.metric("playback_retry_scheduled");
         Host.Request previous = null;
-        for (int cycle = 0; cycle < 3; cycle++) {
+        boolean soak = "true".equals(args.getString("soak"));
+        int cycles = soak ? 15 : 3;
+        for (int cycle = 0; cycle < cycles; cycle++) {
             phase("split"); int before = counter(0);
             show(); Host.Request request = host.latest; show(); show();
             check(host.latest == request && request != previous, "Stress duplicate show keeps one new logical request");
@@ -242,7 +245,7 @@ public final class AndroidIntegrationTest extends Instrumentation {
             await("Stress fresh grant accepts PCM", () -> playingAudio(gate) && audioOutput(gate) != old, 10000);
             check(gate.grant() != grant && !outputPlaying(gate, old), "Stress superseded output stays silent");
             show(); check(host.latest == request && counter(0) == before + 1 && host.reading("stream_ready"), "Stress mute toggles and duplicate show preserve connection");
-            if (cycle == 1) {
+            if (cycle == 1 || soak && cycle == 8) {
                 phase("drop");
                 await("Stress interruption invalidates readiness", () -> !host.reading("stream_ready") && !talkEnabled(), 10000);
                 await("Stress one reconnect", () -> counter(0) == before + 2, 15000);
@@ -255,13 +258,27 @@ public final class AndroidIntegrationTest extends Instrumentation {
             main(() -> host.detach(activity));
             await("Stress transport drains after close", () -> counter(1) == 0, 10000);
             previous = request;
+            if (soak && cycle >= 2) sampleClosedProcess(cycle + 1);
         }
         refreshMetrics();
-        check(host.metric("playback_attempts") == attempts + 3 && host.metric("playback_ready") == ready + 3
+        check(host.metric("playback_attempts") == attempts + cycles && host.metric("playback_ready") == ready + cycles
             && host.metric("playback_failed") == failed && host.metric("playback_cancelled") == cancelled,
             "Stress logical metrics exact despite transport retries and duplicate shows");
-        check(host.metric("playback_retry_scheduled") == retries + 1, "Stress counts one deliberate retry");
+        check(host.metric("playback_retry_scheduled") == retries + (soak ? 2 : 1), "Stress counts deliberate retries");
         check(counter(1) == 0 && counter(2) == 0 && host.lockCalls.get() == 0, "Stress leaves no transports, Talk POST or HA calls");
+    }
+
+    /** Diagnostic only: process-wide PSS/threads, not a memory-leak or hardware benchmark. */
+    private void sampleClosedProcess(int cycle) {
+        SystemClock.sleep(250); // Same short settling interval; no forced GC or pass threshold.
+        android.os.Debug.MemoryInfo memory = new android.os.Debug.MemoryInfo();
+        android.os.Debug.getMemoryInfo(memory);
+        String[] threads = new File("/proc/self/task").list();
+        soakSamples.append("SOAK_SAMPLE cycle=").append(cycle)
+            .append(" pss_kb=").append(memory.getTotalPss())
+            .append(" threads=").append(threads == null ? -1 : threads.length)
+            .append(" active=").append(counter(1)).append(" plays=").append(counter(0)).append('\n');
+        check(counter(1) == 0, "Soak sample has no active fixture transport");
     }
 
     // Inspect the real player/audio gate only in this synthetic fixture. No

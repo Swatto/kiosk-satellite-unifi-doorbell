@@ -2,6 +2,7 @@ name: CI
 on:
   push:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 permissions:
   contents: read
 jobs:
@@ -63,6 +64,8 @@ jobs:
           test -r /dev/kvm && test -w /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Run real Android integration tests (synthetic Protect fixture)
+        env:
+          PROTECT_SOAK: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'emulator-soak') && '1' || '0' }}
         run: bash tools/ci_android.sh
       - name: Upload diagnostics on failure
         if: failure()

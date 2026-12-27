@@ -35,6 +35,24 @@ partial-read handling but do not guarantee a particular TCP segmentation. These
 checks use generated silence and artificial frames, not a physical kiosk or
 measured hardware performance. No microphone permission is declared.
 
+### Optional bounded emulator soak
+
+Run `python3 tools/test_android.py --serial emulator-5554 --soak` on an isolated
+emulator (or `PROTECT_SOAK=1 bash tools/ci_android.sh` on the dedicated CI runner).
+The default lane is unchanged; in a pull request, the explicit `emulator-soak`
+label enables the longer run. The soak runs 15 synthetic stress cycles, with
+3 warm-up cycles and then 12 additional cycles. It emits `SOAK_SAMPLE` lines
+at the end of cycle 3 (baseline) and after cycles 4–15, after the fixture reports
+zero active sessions and a fixed 250 ms settling interval. `pss_kb` is Android
+process-wide proportional set size from `Debug.MemoryInfo`; `threads` counts
+`/proc/self/task` entries (`-1` means unavailable). These include the test host,
+Android runtime and other in-process activity, not just plugin internals. No
+forced garbage collection, absolute threshold or claim of leak freedom is made.
+Compare the recorded samples for trends only; system caching and asynchronous
+cleanup can vary. The same functional safety assertions remain mandatory;
+there are two deliberate reconnects, and the runner timeout is 360 seconds.
+No physical Echo hardware, network shaping, speech, or real HA is involved.
+
 ## Quick pilot before replacing the original
 
 Allow around 10–15 minutes of active testing plus configuration or network
