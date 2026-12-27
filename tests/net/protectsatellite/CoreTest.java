@@ -126,7 +126,7 @@ public final class CoreTest {
         HaLocksTest.run();
         AddressRoutingTest.run();
         h265Tests();
-        videoTlsTests(args[1]);
+        StreamTlsTest.run(args[0], args[1], args[2]);
         tlsTests(args[0]);
         System.out.println("PASS: " + passed + " offline assertions (including local HTTPS API/TLS tests). No Protect connection made.");
     }
@@ -244,37 +244,6 @@ public final class CoreTest {
         URI escaped = ProtectApi.streamUrl(new JSONObject().put("medium", "rtsps://other:7441/token%2Fpart?token=abc%26extra%3Dvalue"), settings);
         check(escaped.getRawPath().equals("/token%2Fpart") && escaped.getRawQuery().equals("token=abc%26extra%3Dvalue"), "Host rewrite preserves escaped path and query verbatim");
 
-    }
-    static void videoTlsTests(String keystore) throws Exception {
-        KeyStore keys = KeyStore.getInstance("PKCS12");
-        try (InputStream in = Files.newInputStream(Paths.get(keystore))) { keys.load(in, "test-only".toCharArray()); }
-        KeyManagerFactory manager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()); manager.init(keys, "test-only".toCharArray());
-        SSLContext ssl = SSLContext.getInstance("TLS"); ssl.init(manager.getKeyManagers(), null, null);
-        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setHttpsConfigurator(new HttpsConfigurator(ssl));
-        AtomicInteger requests = new AtomicInteger();
-        server.createContext("/", exchange -> { requests.incrementAndGet(); exchange.sendResponseHeaders(200, -1); exchange.close(); });
-        server.start();
-        try {
-            Map<String, Object> config = new HashMap<>();
-            config.put("console", "https://127.0.0.1:" + server.getAddress().getPort());
-            config.put("apiKey", "MUST_NOT_BE_SENT_ON_VIDEO");
-            URI video = URI.create("rtsps://127.0.0.1:" + server.getAddress().getPort() + "/mock-stream");
-            for (String pin : new String[] {"", String.join("", Collections.nCopies(64, "0"))}) {
-                config.put("certificatePin", pin);
-                Settings settings = new Settings(config);
-                SecureTransport transport = new SecureTransport(settings);
-                try (SSLSocket socket = (SSLSocket) transport.rtsp(video)) {
-                    check(socket.getSession().getPeerPrincipal().getName().contains("unifi.local"), "RTSPS accepts Protect-like self-signed certificate with mismatched hostname");
-                    check(socket.getSSLParameters().getEndpointIdentificationAlgorithm() == null, "RTSPS hostname verification deliberately disabled");
-                    check(socket.getSession().getProtocol().startsWith("TLS"), "RTSPS remains encrypted");
-                }
-                // Neither unverified video context nor an API pin may weaken HTTPS API TLS.
-                try (ProtectApi api = new ProtectApi(settings)) { rejects(api::cameras, "API must still reject self-signed certificate/wrong pin after video TLS"); }
-                rejects(() -> transport.rtsp(URI.create("rtsps://127.0.0.2:7441/mock-stream")), "video must retain configured-host restriction");
-            }
-            check(requests.get() == 0, "Video TLS test sends no HTTP/API key; invalid API TLS prevents requests");
-        } finally { server.stop(0); }
     }
     static void tlsTests(String keystore) throws Exception {
         KeyStore keys = KeyStore.getInstance("PKCS12");

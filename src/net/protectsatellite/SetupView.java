@@ -24,7 +24,7 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
     private final List<TextView> labels = new ArrayList<>();
     private final List<EditText> inputs = new ArrayList<>();
     private final List<Button> buttons = new ArrayList<>();
-    private final EditText console, key;
+    private final EditText console, key, streamPin;
     private final List<View> gated = new ArrayList<>();
     private LinearLayout crop;
     private final TextView status, certificate;
@@ -56,6 +56,9 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         String origin = Objects.toString(values.get("console"), ""); console.setText(origin.startsWith("https://") ? origin.substring(8) : origin);
         console.setSingleLine(true);
         key = field(connection, "Protect API key", true); key.setText(Objects.toString(values.get("apiKey"), ""));
+        streamPin = field(connection, "RTSPS leaf certificate pin (optional)", false);
+        streamPin.setText(initial.streamCertificatePin);
+        connection.addView(text("Blank uses Android TLS trust. For a self-signed stream enter rtsps://host:port and the independently verified SHA-256 fingerprint, separated by a space. Verify it from a trusted source; never copy an unverified certificate from the network.", 14));
         validate = button("Validate connection"); connection.addView(validate);
         status = text("", 16); content.addView(status);
         certificate = text("", 14); certificate.setTextIsSelectable(true); certificate.setVisibility(GONE); connection.addView(certificate);
@@ -109,11 +112,11 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         controller = new SetupController(values, apply, next -> post(() -> { if (!disposed && controllerStateIs(next)) render(next); }));
         TextWatcher edits = new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int st, int count, int after) {}
-            public void onTextChanged(CharSequence s, int st, int before, int count) { controller.invalidate(); }
+            public void onTextChanged(CharSequence s, int st, int before, int count) { controller.invalidate(); if (s == console.getText()) streamPin.setText(""); }
             public void afterTextChanged(Editable s) {}
         };
-        console.addTextChangedListener(edits); key.addTextChangedListener(edits);
-        validate.setOnClickListener(v -> controller.validate(console.getText().toString(), key.getText().toString()));
+        console.addTextChangedListener(edits); key.addTextChangedListener(edits); streamPin.addTextChangedListener(edits);
+        validate.setOnClickListener(v -> controller.validate(console.getText().toString(), key.getText().toString(), streamPin.getText().toString()));
         accept.setOnClickListener(v -> {
             CertificateProbe.Offer offer = controller.state().certificate;
             if (offer != null) controller.acceptCertificate(offer.fingerprint);
@@ -144,7 +147,7 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         Context app = context.getApplicationContext(); application = app instanceof Application ? (Application) app : null;
         if (application != null) application.registerActivityLifecycleCallbacks(this);
         render(controller.state());
-        if (!initial.cameraId.isEmpty()) controller.validate(console.getText().toString(), key.getText().toString());
+        if (!initial.cameraId.isEmpty()) controller.validate(console.getText().toString(), key.getText().toString(), streamPin.getText().toString());
     }
     private boolean controllerStateIs(SetupController.State state) { return controller.state() == state; }
     private void render(SetupController.State state) {

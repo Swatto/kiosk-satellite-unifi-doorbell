@@ -80,6 +80,7 @@ final class ProtectApi implements AutoCloseable {
         }
         if (!"rtsps".equals(u.getScheme())) throw new IOException(prefix + "RTSPS is required.");
         if (u.getHost() == null) throw new IOException(prefix + "stream host is missing or invalid.");
+        if (u.getPort() == 0 || u.getPort() > 65535) throw new IOException(prefix + "stream port is invalid.");
         if (u.getUserInfo() != null) throw new IOException(prefix + "URLs containing credentials are not supported.");
         if (u.getFragment() != null) throw new IOException(prefix + "URL fragments are not supported.");
         try {

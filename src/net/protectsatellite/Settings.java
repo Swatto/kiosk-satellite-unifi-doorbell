@@ -6,7 +6,10 @@ import java.util.Map;
 
 final class Settings {
     final URI console;
-    final String apiKey, certificatePin, cameraId, cameraAddress, quality, sizing, viewport, controls, lockEntity, autoClose;
+    final String apiKey, certificatePin, streamCertificatePin, cameraId, cameraAddress, quality, sizing, viewport, controls, lockEntity, autoClose;
+    final URI streamPinEndpoint;
+    final String streamFingerprint;
+    private final boolean validStreamPin;
     final float horizontal, vertical;
     final int controlSize, talkLimit, autoCloseSeconds;
     final boolean startMuted, muteWhileTalking, talkEnabled;
@@ -33,6 +36,29 @@ final class Settings {
         String pinConsole = text(m, "certificatePinConsole");
         if (!certificatePin.isEmpty() && !pinConsole.isEmpty() && !pinConsole.equals(console.toString()))
             throw new IllegalArgumentException("Certificate fingerprint belongs to a different console; validate the connection again");
+        // One atomic setting binds the independently verified leaf to a host AND port.
+        Object rawPin = m.get("streamCertificatePin");
+        boolean validPin = rawPin == null || rawPin instanceof String;
+        String streamPin = validPin ? text(m, "streamCertificatePin").trim() : "<invalid stream certificate pin>";
+        URI endpoint = null; String fingerprint = "";
+        if (!streamPin.isEmpty()) {
+            try {
+                String[] parts = streamPin.split("\\s+", 2);
+                endpoint = URI.create(parts[0].toLowerCase(java.util.Locale.ROOT));
+                fingerprint = parts[1].replace(":", "").replace(" ", "").toLowerCase(java.util.Locale.ROOT);
+                if (!"rtsps".equals(endpoint.getScheme()) || endpoint.getHost() == null
+                        || !console.getHost().equalsIgnoreCase(endpoint.getHost()) || endpoint.getPort() < 1 || endpoint.getPort() > 65535
+                        || endpoint.getRawUserInfo() != null || !endpoint.getRawPath().isEmpty() || endpoint.getRawQuery() != null || endpoint.getRawFragment() != null
+                        || !fingerprint.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
+            } catch (RuntimeException e) {
+                // Persisted malformed values must remain editable in setup.
+                // They are NEVER interpreted as blank/system trust.
+                validPin = false; endpoint = null; fingerprint = "";
+            }
+        }
+        streamPinEndpoint = endpoint; streamFingerprint = fingerprint;
+        validStreamPin = validPin;
+        streamCertificatePin = !validPin ? streamPin : endpoint == null ? "" : endpoint.toASCIIString() + " " + fingerprint;
         cameraId = text(m, "cameraId").trim();
         if (!cameraId.isEmpty() && !cameraId.matches("[A-Za-z0-9_-]{1,128}"))
             throw new IllegalArgumentException("Invalid camera ID format");
@@ -61,8 +87,11 @@ final class Settings {
         if (console.getHost().endsWith(".invalid") || apiKey.isEmpty())
             throw new IllegalArgumentException("Set the console hostname and API key in plugin settings");
     }
+    void requireStreamPin() {
+        if (!validStreamPin) throw new IllegalArgumentException("Stream certificate pin must be rtsps://configured-host:port followed by 64 SHA-256 hexadecimal digits");
+    }
     void requireCamera() {
-        requireConnection();
+        requireConnection(); requireStreamPin();
         if (cameraId.isEmpty()) throw new IllegalArgumentException("Choose a doorbell in setup before opening the viewer");
     }
     private static String text(Map<String, Object> m, String key) { Object v = m.get(key); return v instanceof String ? (String) v : ""; }

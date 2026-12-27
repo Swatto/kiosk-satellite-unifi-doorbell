@@ -9,14 +9,14 @@ final class TalkbackAddress {
     interface Save { boolean remember(Settings source, String address); }
     static boolean current(Settings source, Settings current) {
         return source.console.equals(current.console) && source.cameraId.equals(current.cameraId) && source.apiKey.equals(current.apiKey)
-            && source.certificatePin.equals(current.certificatePin);
+            && source.certificatePin.equals(current.certificatePin) && source.streamCertificatePin.equals(current.streamCertificatePin);
     }
     static Map<String, Object> changedSelection(Map<String, Object> incoming, Settings previous) {
         Map<String, Object> next = new HashMap<>(incoming);
-        Map<String, Object> endpoint = new HashMap<>(next); endpoint.put("certificatePin", ""); endpoint.put("certificatePinConsole", "");
+        Map<String, Object> endpoint = new HashMap<>(next); endpoint.put("certificatePin", ""); endpoint.put("certificatePinConsole", ""); endpoint.put("streamCertificatePin", "");
         Settings candidate = new Settings(endpoint);
         if (!candidate.console.equals(previous.console)) {
-            next.put("certificatePin", ""); next.put("certificatePinConsole", ""); next.put("cameraId", ""); next.put("cameraAddress", "");
+            next.put("certificatePin", ""); next.put("certificatePinConsole", ""); next.put("streamCertificatePin", ""); next.put("cameraId", ""); next.put("cameraAddress", "");
         } else if (!candidate.cameraId.equals(previous.cameraId)) next.put("cameraAddress", "");
         return next;
     }

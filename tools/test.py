@@ -122,6 +122,11 @@ if not video_store.exists():
     run(tool('keytool'), '-genkeypair', '-alias', 'test', '-keyalg', 'RSA', '-keysize', '2048',
         '-storetype', 'PKCS12', '-keystore', str(video_store), '-storepass', 'test-only', '-keypass', 'test-only',
         '-dname', 'CN=unifi.local', '-validity', '365', '-ext', 'SAN=dns:unifi.local', '-noprompt')
+expired_store = BUILD / 'test-video-expired.p12'
+if not expired_store.exists():
+    run(tool('keytool'), '-genkeypair', '-alias', 'test', '-keyalg', 'RSA', '-keysize', '2048',
+        '-storetype', 'PKCS12', '-keystore', str(expired_store), '-storepass', 'test-only', '-keypass', 'test-only',
+        '-dname', 'CN=expired.unifi.local', '-startdate', '2020/01/01 00:00:00', '-validity', '1', '-noprompt')
 classes = BUILD / 'classes'
 classes.mkdir(exist_ok=True)
 sdk_root = Path(os.environ.get('ANDROID_HOME', os.environ.get('ANDROID_SDK_ROOT', str(Path.home() / 'android-sdk'))))
@@ -130,5 +135,5 @@ assert platform.exists(), 'Tests require Android platform 35 for compile-time SD
 # Android types only satisfy linkage: no Android view/media APIs execute in these JVM tests.
 sources = [str(p) for folder in ('sdk/src', 'src', 'tests/net') for p in sorted((ROOT / folder).rglob('*.java'))]
 run(tool('javac'), '--release', '17', '-cp', os.pathsep.join((str(jar), str(platform))), '-d', str(classes), *sources)
-run(tool('java'), '-cp', os.pathsep.join((str(classes), str(jar), str(platform))), 'net.protectsatellite.CoreTest', str(store), str(video_store))
+run(tool('java'), '-cp', os.pathsep.join((str(classes), str(jar), str(platform))), 'net.protectsatellite.CoreTest', str(store), str(video_store), str(expired_store))
 print('PASS: manifest defaults, numeric ranges/steps and secret defaults')

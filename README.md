@@ -69,13 +69,16 @@ never include your API key in screenshots or issue reports.
    rejected rather than automatically trusted.
 4. Choose your **Doorbell**, then **Refresh** the **Enabled stream** picker.
    Select an available quality. The plugin never silently changes your quality.
-5. Run **Open Protect doorbell**. An unconfigured plugin opens native setup;
+5. If the RTSPS server uses a separate self-signed certificate, enter the
+   **RTSPS leaf certificate pin** (Advanced settings, or native setup). See
+   [stream certificate verification](#stream-certificate-verification) below.
+6. Run **Open Protect doorbell**. An unconfigured plugin opens native setup;
    the viewer's cog button opens the same setup screen.
 
 Opening the viewer refreshes the doorbell list, stream availability and stream
 URL. Existing-doorbell native setup also validates when opened. Changing
-connection details invalidates the previous result. Validation never starts
-video or the microphone; opening the viewer starts playback, not Talk.
+connection details invalidates the previous result. Validation checks the HTTPS API and stream availability, not stream TLS. It never starts
+video or the microphone; opening the viewer authenticates the stream before playback, not Talk.
 
 On older hosts without guided settings, use **Open Protect doorbell** to enter
 native setup and choose **Save and open doorbell**.
@@ -156,14 +159,48 @@ surface, not a guarantee of physical screen presentation). The latter is off
 during startup, decoder replacement, reconnecting and after failure or close.
 Use actual entity IDs assigned by your HA installation.
 
+### Stream certificate verification
+
+Leave **RTSPS leaf certificate pin** blank when the streaming server has a
+certificate trusted by Android with a matching hostname/IP. Protect commonly
+uses a separate self-signed leaf for video, so otherwise enter one value in
+this format (use the actual streaming port, usually 7441):
+
+```text
+rtsps://console.example.com:7441 <64 hexadecimal SHA-256 digits>
+```
+
+The scope is the same hostname/IP you configured for the console, **not** the
+HTTPS API port. The stream may use a different port; confirm it independently
+from your trusted console configuration. Do not include any stream path, query,
+credentials or token. IPv6 literals must be enclosed in brackets.
+
+Obtain the streaming leaf certificate from a trusted source (e.g. the console's
+local administrative certificate configuration/export, or a separately trusted
+administrative access path). On that trusted source, compute the fingerprint of
+that certificate with `openssl x509 -in verified-stream-leaf.pem -noout
+-fingerprint -sha256`. Copy the fingerprint, with or without colon separators.
+An `openssl s_client` connection on an untrusted network is not independent
+verification; do not approve its result alone. If you cannot independently
+verify the leaf, leave the stream closed. No plugin probe or automatic pinning
+is performed.
+
+After an intentional certificate rotation, independently verify the replacement
+and replace the pin explicitly. To switch to system trust, explicitly clear the
+pin. A console change clears the old approval; a changed streaming port requires
+an independently verified new explicit scope. A saved pin never falls back to
+system trust, and there is no insecure compatibility setting.
+
 ## Security and limitations
 
 - HTTPS API requests use Android trust and hostname verification, or an explicitly
   approved SHA-256 certificate pin scoped to the console. HTTP is not supported.
-- **RTSPS is encrypted but does not verify the stream server's certificate or
-  hostname.** This accommodates Protect's separate self-signed streaming
-  certificate, but does not protect against server impersonation. Use a trusted
-  network and restrict access with firewall rules.
+- RTSPS authenticates the streaming server via Android certificate/hostname trust,
+  or an independently verified SHA-256 leaf certificate pin specific to the
+  configured host and stream port. The HTTPS API pin is never used for RTSPS.
+  A different certificate, expired certificate or changed pinned port fails closed.
+  Older settings without a stream pin now require normal TLS trust; there is no
+  unverified mode.
 - **UDP talkback is unencrypted.** Its destination is obtained from the authenticated
   Protect response and checked before use. Special addresses such as loopback,
   unspecified, link-local, multicast and limited-broadcast addresses are rejected.
