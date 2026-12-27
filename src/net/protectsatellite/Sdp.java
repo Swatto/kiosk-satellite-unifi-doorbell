@@ -47,8 +47,18 @@ final class Sdp {
     }
     static URI control(URI base, String value) throws IOException {
         try {
-            URI u = value.startsWith("rtsp:") || value.startsWith("rtsps:") ? URI.create(value)
-                : URI.create(base.toString().endsWith("/") ? base.toString() : base.toString() + "/").resolve(value);
+            URI reference = URI.create(value);
+            URI u;
+            if (reference.isAbsolute()) u = reference;
+            else {
+                // In Protect, relative media controls are children of the
+                // stream path. Append the slash to the path, not the query.
+                String origin = base.getScheme() + "://" + base.getRawAuthority();
+                String path = base.getRawPath();
+                String directory = origin + path + (path.endsWith("/") ? "" : "/");
+                u = value.startsWith("?") ? URI.create(origin + path + value)
+                    : URI.create(directory).resolve(reference);
+            }
             if (u.getHost() == null || !u.getHost().equalsIgnoreCase(base.getHost()) || u.getUserInfo() != null
                     || u.getRawFragment() != null || u.getPort() != base.getPort()
                     || !("rtsp".equals(u.getScheme()) || "rtsps".equals(u.getScheme()))) throw new IllegalArgumentException();

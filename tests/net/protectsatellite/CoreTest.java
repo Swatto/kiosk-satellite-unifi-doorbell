@@ -72,6 +72,18 @@ public final class CoreTest {
         check(Arrays.equals(depacketizer.accept(new Protocol.Rtp(end)), new byte[] {0, 0, 0, 1, 0x65, 1, 2, 3, 4}), "H264 FU reassembly and sequence wrap");
         Protocol.H264 loss = new Protocol.H264(); loss.accept(new Protocol.Rtp(start)); end[3] = 2;
         check(loss.accept(new Protocol.Rtp(end)) == null, "Drop fragmented frame on packet loss");
+        Protocol.H264 partial = new Protocol.H264();
+        partial.accept(h264Packet(new byte[] {0x61, 1}, 10, 100, false));
+        check(partial.accept(h264Packet(new byte[] {0x61, 3}, 12, 100, true)) == null, "H264 drops all slices after packet loss");
+        check(partial.accept(h264Packet(new byte[] {0x61, 4}, 13, 100, true)) == null, "H264 ignores remainder of damaged timestamp");
+        check(partial.accept(h264Packet(new byte[] {0x65, 5}, 14, 200, true)) != null, "H264 recovers at next timestamp");
+        Protocol.H264 orphan = new Protocol.H264();
+        check(orphan.accept(h264Packet(new byte[] {0x7c, 0x45, 1}, 1, 100, false)) == null, "H264 orphan FU is discarded");
+        check(orphan.accept(h264Packet(new byte[] {0x61, 2}, 2, 100, true)) == null, "Orphan FU marks entire access unit damaged");
+        Protocol.H264 premature = new Protocol.H264();
+        check(premature.accept(h264Packet(new byte[] {0x7c, (byte) 0x85, 1}, 1, 100, true)) == null, "Marker cannot finish incomplete H264 FU");
+        CoreTest.rejects(() -> new Protocol.H264().accept(h264Packet(new byte[] {0x7c, (byte) 0xc5, 1}, 1, 100, true)), "H264 FU with start and end simultaneously");
+
         byte[] aggregation = Protocol.rtp(new byte[] {24, 0, 2, 0x67, 1, 0, 2, 0x68, 2}, 4, 10, 0, 96); aggregation[1] |= (byte) 128;
         check(new Protocol.H264().accept(new Protocol.Rtp(aggregation)).length == 12, "H264 aggregation");
         byte[] malformed = Protocol.rtp(new byte[] {24, 0, 100, 1}, 5, 11, 0, 96);
@@ -87,6 +99,11 @@ public final class CoreTest {
         check(tracks.size() == 2 && tracks.get(0).rate == 90000 && tracks.get(1).fmtp.get("sizelength").equals("13"), "SDP tracks and fmtp");
         URI base = URI.create("rtsps://console:7441/token");
         check(Sdp.control(base, "trackID=0").toString().equals("rtsps://console:7441/token/trackID=0"), "Relative RTSP control");
+        URI queryBase = URI.create("rtsps://console:7441/token%2Fsegment?token=abc%26extra");
+        check(Sdp.control(queryBase, "trackID=0").toASCIIString().equals("rtsps://console:7441/token%2Fsegment/trackID=0"), "Relative RTSP control preserves escaped base path");
+        check(Sdp.control(queryBase, "trackID=1?key=a%26b").toASCIIString().equals("rtsps://console:7441/token%2Fsegment/trackID=1?key=a%26b"), "Relative control preserves its own query");
+        check(Sdp.control(queryBase, "?track=1").toASCIIString().equals("rtsps://console:7441/token%2Fsegment?track=1"), "Query-only control retains base path");
+
         rejects(() -> Sdp.control(base, "rtsps://attacker:7441/token"), "foreign control host");
         rejects(() -> Sdp.control(base, "rtsps://console:9999/token"), "foreign control port");
         rejects(() -> Sdp.parse("m=video 0 RTP/SAVP 96\na=control:track\n"), "SRTP not silently treated as RTP");
@@ -111,6 +128,11 @@ public final class CoreTest {
         videoTlsTests(args[1]);
         tlsTests(args[0]);
         System.out.println("PASS: " + passed + " offline assertions (including local HTTPS API/TLS tests). No Protect connection made.");
+    }
+    static Protocol.Rtp h264Packet(byte[] data, int sequence, long timestamp, boolean marker) throws Exception {
+        byte[] packet = Protocol.rtp(data, sequence, timestamp, 1234, 96);
+        if (marker) packet[1] |= (byte) 128;
+        return new Protocol.Rtp(packet);
     }
     static Protocol.Rtp hevcPacket(byte[] data, int sequence, long timestamp, boolean marker) throws Exception {
         byte[] packet = Protocol.rtp(data, sequence, timestamp, 1234, 98);
@@ -218,6 +240,9 @@ public final class CoreTest {
         check(parsed.getHost().equals("console.example") && parsed.getPort() == 7441 && parsed.getPath().equals("/secret-path") && parsed.getQuery() == null, "Valid RTSPS behavior unchanged");
         URI query = ProtectApi.streamUrl(new JSONObject().put("medium", "rtsps://secret-host:7441/secret-path?token=secret-query"), settings);
         check(query.getQuery().equals("token=secret-query"), "Unrelated stream query preserved internally, not printed");
+        URI escaped = ProtectApi.streamUrl(new JSONObject().put("medium", "rtsps://other:7441/token%2Fpart?token=abc%26extra%3Dvalue"), settings);
+        check(escaped.getRawPath().equals("/token%2Fpart") && escaped.getRawQuery().equals("token=abc%26extra%3Dvalue"), "Host rewrite preserves escaped path and query verbatim");
+
     }
     static void videoTlsTests(String keystore) throws Exception {
         KeyStore keys = KeyStore.getInstance("PKCS12");
@@ -307,7 +332,8 @@ public final class CoreTest {
             }
             m.put("cameraId", "cam1");
             int beforePluginPosts = posts.get();
-            passed += PluginTest.run(m);
+            int lifecycleChecks = PluginTest.run(m);
+            passed += lifecycleChecks;
             SetupTest.network(m, requests);
             check(posts.get() == beforePluginPosts, "Plugin lifecycle and guided setup never create talkback sessions");
         } finally { server.stop(0); }

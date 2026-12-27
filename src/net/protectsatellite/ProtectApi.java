@@ -3,13 +3,19 @@ package net.protectsatellite;
 
 import java.io.*;
 import java.net.URI;
-import java.net.HttpURLConnection;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.*;
 
 final class ProtectApi implements AutoCloseable {
     private static final int MAX_RESPONSE = 1024 * 1024;
+    static final class HttpStatusException extends IOException {
+        final int code;
+        HttpStatusException(int code) {
+            super("Protect API returned HTTP " + code + "; verify API version and permissions");
+            this.code = code;
+        }
+    }
     final Settings settings;
     final SecureTransport tls;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -27,7 +33,7 @@ final class ProtectApi implements AutoCloseable {
             if (closed.get()) throw new IOException("Request cancelled");
             int code = c.getResponseCode();
             if (code == 401 || code == 403) throw new IOException("Protect rejected the API key or its permissions (HTTP " + code + ")");
-            if (code < 200 || code >= 300) throw new IOException("Protect API returned HTTP " + code + "; verify API version and permissions");
+            if (code < 200 || code >= 300) throw new HttpStatusException(code);
             try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] b = new byte[4096]; int n;
                 while ((n = in.read(b)) != -1) { if (closed.get()) throw new IOException("Request cancelled"); if (out.size() + n > MAX_RESPONSE) throw new IOException("Protect response exceeds safety limit"); out.write(b, 0, n); }
@@ -79,7 +85,10 @@ final class ProtectApi implements AutoCloseable {
         try {
             // Multi-VLAN consoles can return a different interface. Keep token and port,
             // but use the explicitly configured console host for reachability and TLS identity.
-            return new URI(u.getScheme(), null, settings.console.getHost(), u.getPort(), u.getPath(), u.getQuery(), null);
+            // Compose only the authority; the original escaped path and query
+            // are opaque protocol data and must not be decoded/re-encoded.
+            String authority = new URI(u.getScheme(), null, settings.console.getHost(), u.getPort(), null, null, null).toASCIIString();
+            return new URI(authority + u.getRawPath() + (u.getRawQuery() == null ? "" : "?" + u.getRawQuery()));
         } catch (java.net.URISyntaxException | RuntimeException e) {
             throw new IOException(prefix + "stream URL could not be prepared.");
         }

@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** RTSPS/TCP receiver. Android MediaCodec decodes H264/H265 and AAC; no external service. */
 final class StreamPlayer implements AutoCloseable {
-    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason) { failed(); } }
+    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason) { failed(); } default void retrying(String reason, long delayMs) {} default void ready() {} }
     private final Settings settings;
     private final Surface surface;
     private final Listener listener;
@@ -22,88 +22,127 @@ final class StreamPlayer implements AutoCloseable {
     private InputStream in; private OutputStream out; private int cseq;
     private String session = "";
     private final Map<Integer, Decoder> decoders = new HashMap<>();
-    private final Protocol.H264 h264 = new Protocol.H264();
-    private final Protocol.H265 h265 = new Protocol.H265();
-    private long lastVideoFrame;
+    private Protocol.H264 h264;
+    private Protocol.H265 h265;
+    private volatile Thread worker;
+    private long lastVideoFrame, firstVideoFrame;
+    private volatile boolean videoReady;
+    private boolean connecting;
     StreamPlayer(Settings settings, Surface surface, Listener listener) {
         this.settings = settings; this.surface = surface; this.listener = listener; muted = settings.startMuted;
     }
-    void start() { Thread t = new Thread(this::run, "protect-stream"); t.setDaemon(true); t.start(); }
+    void start() {
+        Thread t = new Thread(this::run, "protect-stream"); t.setDaemon(true); worker = t; t.start();
+    }
     void setMuted(boolean value) { muted = value; }
+    boolean isReady() { return videoReady && !closed.get(); }
     private void run() {
-        boolean connecting = true;
+        RetryPolicy retries = new RetryPolicy();
         try {
-            settings.requireCamera();
-            ProtectApi connection = new ProtectApi(settings); api = connection;
-            if (closed.get()) return;
-            List<DiscoveredCamera> cameras = DiscoveredCamera.parse(connection.cameras()); boolean found = false;
-            for (DiscoveredCamera camera : cameras) if (camera.id.equals(settings.cameraId)) found = true;
-            if (!found) throw new IOException("Selected UniFi doorbell is no longer available; choose a discovered doorbell in Setup");
-            org.json.JSONObject streams = connection.streams(settings.cameraId);
-            if (closed.get()) return;
-            listener.discovered(cameras, StreamChoices.enabled(streams, settings));
-            URI url = ProtectApi.streamUrl(streams, settings);
-            if (closed.get()) return;
-            Socket connected = connection.tls.rtsp(url);
-            socketCleanup = new NetworkCleanup.Task(connected::close);
-            if (closed.get()) return;
-            in = new BufferedInputStream(connected.getInputStream()); out = connected.getOutputStream();
-            Protocol.Message description = request("DESCRIBE", url, "Accept: application/sdp\r\n");
-            connecting = false; // SDP/codec errors are media errors, not connection failures.
-            List<Sdp.Track> tracks = Sdp.parse(new String(description.body, "UTF-8"));
-            URI base = url;
-            if (description.headers.containsKey("content-base")) base = Sdp.control(url, description.headers.get("content-base"));
-            boolean hasVideo = false, hasAudio = false; int channel = 0; String videoLabel = "";
-            for (Sdp.Track track : tracks) {
-                boolean video = "video".equals(track.kind) && !hasVideo;
-                boolean audio = "audio".equals(track.kind) && !hasAudio;
-                if (!video && !audio) continue;
-                if (video) { Sdp.videoMime(track); videoLabel = track.codec; }
-                if (audio && !"MPEG4-GENERIC".equals(track.codec)) {
-                    listener.status("Video only: this stream's listening codec is not yet supported", false); continue;
-                }
-                Decoder decoder = new Decoder(track, video);
-                decoders.put(channel, decoder);
-                connecting = true;
-                Protocol.Message setup = request("SETUP", Sdp.control(base, track.control), "Transport: RTP/AVP/TCP;unicast;interleaved=" + channel + "-" + (channel + 1) + "\r\n");
-                String transport = setup.headers.getOrDefault("transport", "");
-                if (!transport.toLowerCase(Locale.ROOT).contains("interleaved=" + channel + "-" + (channel + 1)))
-                    throw new IOException("Protect did not accept requested interleaved RTP channels");
-                String returnedSession = setup.headers.getOrDefault("session", "").split(";")[0];
-                if (returnedSession.isEmpty() || returnedSession.contains("\r") || returnedSession.contains("\n")) throw new IOException("Missing RTSP session");
-                if (!session.isEmpty() && !session.equals(returnedSession)) throw new IOException("RTSP session changed during setup");
-                session = returnedSession;
-                hasVideo |= video; hasAudio |= audio; channel += 2;
-                connecting = false;
-            }
-            if (!hasVideo) throw new IOException("No compatible video track found");
-            connecting = true; request("PLAY", base, "Range: npt=0.000-\r\n"); connecting = false;
-            listener.status("Connected — " + videoLabel + " video" + (hasAudio ? " / AAC listening" : " (listening unavailable)"), false);
-            long keepalive = System.nanoTime(); lastVideoFrame = keepalive;
             while (!closed.get()) {
-                Protocol.Message message = Protocol.read(in);
-                if (message.channel >= 0) packet(message);
-                else if (message.status < 200 || message.status >= 300) throw new IOException("RTSP keepalive rejected");
-                long now = System.nanoTime();
-                if (now - keepalive > 15_000_000_000L) { send("GET_PARAMETER", base, ""); keepalive = now; }
-                if (now - lastVideoFrame > 10_000_000_000L) {
-                    boolean fallback = false;
-                    for (Decoder decoder : decoders.values()) if (decoder.video && decoder.videoDecoder != null) fallback = decoder.videoDecoder.fallbackAfterStall();
-                    if (!fallback) throw new IOException("Video decoder stalled or stream parameters/keyframe missing; try medium or low quality");
-                    lastVideoFrame = now; listener.decoderFallback();
-                }
-            }
-        } catch (Exception e) {
-            if (!closed.get()) {
-                String reason = Failures.describe(e, "Stream failed; verify network, TLS and selected codec");
-                listener.status(reason, true);
-                if (FailureRouting.setup(e, connecting)) listener.connectionFailed(reason);
-                else listener.failed();
+                connecting = true; videoReady = false; firstVideoFrame = 0;
+                h264 = new Protocol.H264(); h265 = new Protocol.H265();
+                session = ""; cseq = 0;
+                long retryDelay = -1;
+                try { playAttempt(); }
+                catch (Exception e) {
+                    if (closed.get()) return;
+                    videoReady = false;
+                    String reason = Failures.describe(e, "Stream failed; verify network, TLS and selected codec");
+                    long healthyMillis = firstVideoFrame == 0 ? 0 : (lastVideoFrame - firstVideoFrame) / 1000000L;
+                    retryDelay = retries.nextDelay(e, healthyMillis);
+                    if (retryDelay >= 0) listener.retrying(reason, retryDelay);
+                    else {
+                        listener.status(reason, true);
+                        if (FailureRouting.setup(e, connecting)) listener.connectionFailed(reason);
+                        else listener.failed();
+                    }
+                } finally { cleanupAttempt(); }
+                if (retryDelay < 0 || closed.get()) return;
+                try { Thread.sleep(retryDelay); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
             }
         } finally {
-            close();
-            for (Decoder decoder : decoders.values()) decoder.close(); decoders.clear();
+            closed.set(true); worker = null;
             try { surface.release(); } catch (RuntimeException ignored) {}
+        }
+    }
+    private void playAttempt() throws Exception {
+        settings.requireCamera();
+        ProtectApi connection = new ProtectApi(settings); api = connection;
+        if (closed.get()) return;
+        List<DiscoveredCamera> cameras = DiscoveredCamera.parse(connection.cameras()); boolean found = false;
+        for (DiscoveredCamera camera : cameras) if (camera.id.equals(settings.cameraId)) found = true;
+        if (!found) throw new IOException("Selected UniFi doorbell is no longer available; choose a discovered doorbell in Setup");
+        org.json.JSONObject streams = connection.streams(settings.cameraId);
+        if (closed.get()) return;
+        listener.discovered(cameras, StreamChoices.enabled(streams, settings));
+        URI url = ProtectApi.streamUrl(streams, settings);
+        if (closed.get()) return;
+        Socket connected = connection.tls.rtsp(url, raw -> {
+            NetworkCleanup.Task task = new NetworkCleanup.Task(raw::close);
+            socketCleanup = task;
+            if (closed.get()) task.close();
+        });
+        socketCleanup = new NetworkCleanup.Task(connected::close);
+        if (closed.get()) return;
+        in = new BufferedInputStream(connected.getInputStream()); out = connected.getOutputStream();
+        Protocol.Message description = request("DESCRIBE", url, "Accept: application/sdp\r\n");
+        connecting = false; // SDP/codec errors are media errors, not connection failures.
+        List<Sdp.Track> tracks = Sdp.parse(new String(description.body, "UTF-8"));
+        URI base = url;
+        if (description.headers.containsKey("content-base")) base = Sdp.control(url, description.headers.get("content-base"));
+        boolean hasVideo = false, hasAudio = false; int channel = 0; String videoLabel = "";
+        for (Sdp.Track track : tracks) {
+            boolean video = "video".equals(track.kind) && !hasVideo;
+            boolean audio = "audio".equals(track.kind) && !hasAudio;
+            if (!video && !audio) continue;
+            if (video) { Sdp.videoMime(track); videoLabel = track.codec; }
+            if (audio && !"MPEG4-GENERIC".equals(track.codec)) {
+                listener.status("Video only: this stream's listening codec is not yet supported", false); continue;
+            }
+            Decoder decoder = new Decoder(track, video);
+            decoders.put(channel, decoder);
+            connecting = true;
+            Protocol.Message setup = request("SETUP", Sdp.control(base, track.control), "Transport: RTP/AVP/TCP;unicast;interleaved=" + channel + "-" + (channel + 1) + "\r\n");
+            String transport = setup.headers.getOrDefault("transport", "");
+            if (!transport.toLowerCase(Locale.ROOT).contains("interleaved=" + channel + "-" + (channel + 1)))
+                throw new IOException("Protect did not accept requested interleaved RTP channels");
+            String returnedSession = setup.headers.getOrDefault("session", "").split(";")[0];
+            if (returnedSession.isEmpty() || returnedSession.contains("\r") || returnedSession.contains("\n")) throw new IOException("Missing RTSP session");
+            if (!session.isEmpty() && !session.equals(returnedSession)) throw new IOException("RTSP session changed during setup");
+            session = returnedSession;
+            hasVideo |= video; hasAudio |= audio; channel += 2;
+            connecting = false;
+        }
+        if (!hasVideo) throw new IOException("No compatible video track found");
+        connecting = true; request("PLAY", base, "Range: npt=0.000-\r\n"); connecting = false;
+        listener.status("Connected — " + videoLabel + " video" + (hasAudio ? " / AAC listening" : " (listening unavailable)"), false);
+        long keepalive = System.nanoTime(); lastVideoFrame = keepalive;
+        while (!closed.get()) {
+            Protocol.Message message = Protocol.read(in);
+            if (message.channel >= 0) packet(message);
+            else if (message.status < 200 || message.status >= 300) throw new IOException("RTSP keepalive rejected");
+            long now = System.nanoTime();
+            if (now - keepalive > 15_000_000_000L) { send("GET_PARAMETER", base, ""); keepalive = now; }
+            if (now - lastVideoFrame > 10_000_000_000L) {
+                boolean fallback = false;
+                for (Decoder decoder : decoders.values()) if (decoder.video && decoder.videoDecoder != null) fallback = decoder.videoDecoder.fallbackAfterStall();
+                if (!fallback) throw new IOException("Video decoder stalled or stream parameters/keyframe missing; try medium or low quality");
+                lastVideoFrame = now; videoReady = false; firstVideoFrame = 0; listener.decoderFallback();
+            }
+        }
+    }
+    private void cleanupAttempt() {
+        ProtectApi a = api; api = null; if (a != null) a.close();
+        NetworkCleanup.Task task = socketCleanup; socketCleanup = null; if (task != null) task.close();
+        for (Decoder decoder : decoders.values()) decoder.close(); decoders.clear();
+        in = null; out = null;
+    }
+    private void onVideoFrame() {
+        long now = System.nanoTime(); lastVideoFrame = now;
+        if (!videoReady && !closed.get()) {
+            videoReady = true; firstVideoFrame = now; listener.ready();
         }
     }
     private void send(String method, URI uri, String extra) throws IOException {
@@ -149,6 +188,7 @@ final class StreamPlayer implements AutoCloseable {
         closed.set(true);
         ProtectApi a = api; if (a != null) a.close();
         NetworkCleanup.Task task = socketCleanup; if (task != null) task.close();
+        Thread t = worker; if (t != null && t != Thread.currentThread()) t.interrupt();
     }
     private final class Decoder implements AutoCloseable {
         final Sdp.Track track; final boolean video;
@@ -159,7 +199,14 @@ final class StreamPlayer implements AutoCloseable {
             try {
                 MediaFormat format;
                 if (video) {
-                    videoDecoder = new VideoDecoder(track, surface, listener, closed, () -> lastVideoFrame = System.nanoTime());
+                    videoDecoder = new VideoDecoder(track, surface, new Listener() {
+                        public void status(String message, boolean error) { listener.status(message, error); }
+                        public void size(int width, int height) { listener.size(width, height); }
+                        public void failed() { listener.failed(); }
+                        public void decoderFallback() {
+                            videoReady = false; firstVideoFrame = 0; listener.decoderFallback();
+                        }
+                    }, closed, StreamPlayer.this::onVideoFrame);
                     return;
                 } else {
                     if (track.channels < 1 || track.channels > 2 || track.rate < 8000 || track.rate > 96000

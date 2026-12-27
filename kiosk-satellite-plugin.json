@@ -3,16 +3,17 @@
   "apiVersion": 1,
   "id": "protect-camera",
   "name": "UniFi Protect Doorbell",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "minAndroidSdk": 26,
   "entryClass": "net.protectsatellite.ProtectPlugin",
   "description": "Live UniFi Protect doorbell video, listening and two-way audio. Includes guided setup and optional Home Assistant door-lock control. No restreamer required.",
   "author": "Mark Andrew",
   "icon": "icon.png",
   "license": "Apache-2.0",
-  "capabilities": ["overlay", "host.read", "ha"],
+  "capabilities": ["overlay", "host.read", "ha", "entities"],
   "commands": [
-    {"id": "show", "title": "Open Protect doorbell"}
+    {"id": "show", "title": "Open Protect doorbell"},
+    {"id": "hide", "title": "Close Protect doorbell"}
   ],
   "buttons": [
     {"id": "validateConnection", "title": "Connect to Protect", "label": "Validate", "group": "Connection", "description": "Check the connection and find UniFi doorbells. Does not start video or the microphone."}

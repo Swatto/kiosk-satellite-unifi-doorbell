@@ -50,7 +50,8 @@ For local developer builds, use **Plugin Manager > Developer Tools > Install fro
 
 Update without uninstalling to retain your saved settings. The internal plugin
 ID remains `protect-camera`, and its Open command remains `show`, preserving
-existing action references. Release filenames therefore remain
+existing action references. A new `hide` command exposes remote close without
+replacing the existing Open command. Release filenames therefore remain
 `protect-camera-<version>.zip`.
 
 Switching between local ZIP and repository installation may require uninstalling,
@@ -122,7 +123,9 @@ the button. No extra Home Assistant credentials are required.
 **A tap operates the selected lock immediately, without confirmation.** Green
 means locked; red means unlocked. The button is hidden if state or availability
 is unknown. Each tap rechecks state before issuing an explicit lock or unlock
-command; uncertain operations are not retried automatically. Locks requiring an
+command; uncertain operations are not retried automatically. If state confirmation
+does not arrive within 10 seconds, the button leaves its busy state and
+requests the current lock state without repeating the lock or unlock action. Locks requiring an
 unlock code may reject the command because the plugin does not supply a code.
 Setup, opening video and Talk never operate the lock.
 
@@ -137,6 +140,18 @@ In Home Assistant, create an automation for the real doorbell press event and
 call `button.press` on that satellite's exposed plugin Open button. Use the
 actual entities from your installation. Add the satellite's supported screen-on
 action if needed. The plugin does not create automations or change dashboards.
+
+Expose **Close Protect doorbell** as another action button to close the viewer
+from Home Assistant. Repeated Open commands keep the current viewer (including
+its existing inactivity timer and Talk session), and never interrupt native
+Setup. After a terminal playback failure, Open can start a fresh session.
+
+With the kiosk's native entities enabled, two read-only binary sensors are
+published: **Doorbell viewer open** (the camera overlay has been requested,
+not a guarantee that it is visible above the host's other UI), and **Doorbell
+video ready** (a decoded video frame has been produced for the active session).
+The latter is off during startup, reconnecting and after failure or close.
+Use actual entity IDs assigned by your HA installation.
 
 ## Security and limitations
 
@@ -157,8 +172,12 @@ action if needed. The plugin does not create automations or change dashboards.
   and the transient server session is left to expire.
 - One selected doorbell per satellite. H.264/H.265 video and AAC-LC listening are
   supported within device capabilities. Talk uses negotiated AAC/UDP or Opus/RTP.
-  Unsupported codecs or stream formats fail explicitly. There is no transcoding,
-  SRTP support or automatic reconnection. Opus talkback needs an Opus encoder,
+  Unsupported codecs or stream formats fail explicitly. There is no transcoding or SRTP support. Transient transport errors and
+  HTTP 408/429/5xx trigger at most three retries (1, 2, 4 seconds after cleanup;
+  connection time is additional). The budget resets after 30 seconds of
+  decoded video. TLS identity, permission and codec failures do not retry;
+  exhausted retries stay in the viewer with an error. Reconnecting never
+  resumes a Talk session; Talk is enabled only after a decoded video frame. Opus talkback needs an Opus encoder,
   which stock Android only provides from Android 10; older devices report that
   limitation instead of connecting.
 - High-quality streams may exceed the device's decoder capabilities. Software

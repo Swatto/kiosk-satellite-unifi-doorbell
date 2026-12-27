@@ -37,7 +37,7 @@ for setting in manifest['settings']:
     if setting['type'] == 'secret':
         assert setting['default'] == ''
 assert next(s for s in manifest['settings'] if s['key'] == 'talkEnabled')['default'] is False
-assert [command['id'] for command in manifest['commands']] == ['show'], 'Exactly one menu action; retained show ID preserves host visibility choices'
+assert [command['id'] for command in manifest['commands']] == ['show', 'hide'], 'Remote open/close; retained show ID preserves host visibility choices'
 assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell'
 assert manifest['commands'][0]['title'] == 'Open Protect doorbell'
 assert manifest['minAndroidSdk'] == 26, 'AudioFocusRequest requires Android 8/API 26'
@@ -60,7 +60,7 @@ assert next(s for s in manifest['settings'] if s['key'] == 'controls')['default'
 assert next(s for s in manifest['settings'] if s['key'] == 'sizing')['default'] == 'Stretch'
 assert next(s for s in manifest['settings'] if s['key'] == 'lockEntity')['type'] == 'entity'
 assert next(s for s in manifest['settings'] if s['key'] == 'lockEntity')['domain'] == 'lock'
-assert set(manifest['capabilities']) == {'overlay', 'host.read', 'ha'}
+assert set(manifest['capabilities']) == {'overlay', 'host.read', 'ha', 'entities'}
 fields = {s['key']: s for s in manifest['settings']}
 assert fields['connectionState']['default'] == 'unvalidated'
 for key in ('cameraId', 'quality', 'sizing', 'viewport', 'controls', 'autoClose', 'controlSize', 'startMuted', 'muteWhileTalking', 'talkEnabled', 'talkLimit', 'lockEntity'):

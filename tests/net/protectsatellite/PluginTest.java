@@ -12,6 +12,8 @@ final class PluginTest {
         volatile Map<String, Object> saved;
         volatile OverlaySpec overlay;
         volatile String overlayKey;
+        final Map<String, Boolean> readings = new HashMap<>();
+        public void publishBinarySensor(String key, String name, String deviceClass, Boolean state) { readings.put(key, state); }
         public void status(String text, boolean error) { CoreTest.check(text.length() <= 1000, "Host status length"); messages.add(text); }
         public void saveSettings(Map<String, Object> values) { saved = new HashMap<>(values); }
         public void showWindow(String title, String text, String button) { throw new AssertionError("No diagnostic windows in the release plugin"); }
@@ -27,14 +29,27 @@ final class PluginTest {
         plugin.start(h, config);
         try {
             if (h.messages.size() != 1 || !h.messages.get(0).startsWith("Open Protect doorbell")) throw new AssertionError("Startup should provide normal setup guidance only"); checks++;
+            CoreTest.check(Boolean.FALSE.equals(h.readings.get("viewer_open")) && Boolean.FALSE.equals(h.readings.get("stream_ready")), "Initial viewer and video sensors are off");
             plugin.configure(config);
             if (h.saved != null) throw new AssertionError("Ordinary configure must not rewrite saved preferences"); checks++;
             plugin.execute("setup", Collections.emptyMap());
             if (h.overlay == null || !h.overlay.closeOnBack()) throw new AssertionError("Setup must use a stock dismissible overlay"); checks++;
             CoreTest.rejects(() -> plugin.execute("diagnose", Collections.emptyMap()), "Removed diagnostic command cannot run");
+            OverlaySpec setup = h.overlay;
+            plugin.execute("show", Collections.emptyMap());
+            CoreTest.check(h.overlay == setup, "External show does not replace active setup");
+            plugin.onEvent("overlay.closed", Collections.singletonMap("key", "setup"));
             plugin.execute("show", Collections.emptyMap());
             if (!"camera".equals(h.overlayKey) || h.overlay == null || h.overlay.width() != OverlaySpec.FILL || h.overlay.height() != OverlaySpec.FILL || !h.overlay.closeOnBack())
                 throw new AssertionError("Camera must remain a full-screen dismissible overlay"); checks++;
+            CoreTest.check(Boolean.TRUE.equals(h.readings.get("viewer_open")) && Boolean.FALSE.equals(h.readings.get("stream_ready")), "Viewer intent is published before first video frame");
+            OverlaySpec first = h.overlay;
+            plugin.execute("show", Collections.emptyMap());
+            CoreTest.check(h.overlay == first, "Duplicate show preserves pending or active overlay");
+            plugin.onEvent("overlay.closed", Collections.singletonMap("key", "camera"));
+            plugin.execute("show", Collections.emptyMap());
+            CoreTest.check(h.overlay != first, "Back close clears overlay request even before native view exists");
+
             java.lang.reflect.Method openSetup = ProtectPlugin.class.getDeclaredMethod("setup", String.class, boolean.class); openSetup.setAccessible(true);
             openSetup.invoke(plugin, "", true);
             if (!"setup".equals(h.overlayKey)) throw new AssertionError("Viewer settings opens setup"); checks++;
@@ -58,6 +73,7 @@ final class PluginTest {
                 throw new AssertionError("Must not save session URLs"); checks++;
             plugin.execute("hide", Collections.emptyMap());
             if (h.overlay != null) throw new AssertionError("Closing should remove camera overlay"); checks++;
+            CoreTest.check(Boolean.FALSE.equals(h.readings.get("viewer_open")) && Boolean.FALSE.equals(h.readings.get("stream_ready")), "Hide clears both readings");
             if (!Boolean.FALSE.equals(remember.invoke(plugin, new Settings(config), "10.0.1.99", token)) || !"10.0.1.20".equals(h.saved.get("cameraAddress")))
                 throw new AssertionError("Cancelled viewer must reject late destination saves"); checks++;
             // Changing consoles revokes a previously accepted/manual API pin.

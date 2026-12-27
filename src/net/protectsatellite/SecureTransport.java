@@ -41,10 +41,12 @@ final class SecureTransport {
         // including consoles whose certificate SAN does not contain their LAN IP.
         if (!settings.certificatePin.isEmpty()) connection.setHostnameVerifier((host, session) -> host.equals(settings.console.getHost()));
     }
-    Socket rtsp(URI uri) throws IOException {
+    Socket rtsp(URI uri) throws IOException { return rtsp(uri, socket -> {}); }
+    Socket rtsp(URI uri, java.util.function.Consumer<Socket> register) throws IOException {
         if (!uri.getHost().equalsIgnoreCase(settings.console.getHost())) throw new IOException("Unexpected streaming host");
         Socket raw = new Socket();
         try {
+            register.accept(raw); // Allow cancellation before connect or TLS handshake.
             int port = uri.getPort() > 0 ? uri.getPort() : 7441;
             raw.connect(new InetSocketAddress(uri.getHost(), port), 8000);
             // Match HA's UniFi Protect camera stream_options[verify_ssl] = False.

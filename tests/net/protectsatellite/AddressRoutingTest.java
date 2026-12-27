@@ -36,7 +36,17 @@ final class AddressRoutingTest {
         edited = new HashMap<>(values); edited.put("apiKey", "replacement-key");
         CoreTest.check(!TalkbackAddress.current(original, new Settings(edited)), "Old-credential result cannot save into changed settings");
         CoreTest.check(FailureRouting.setup(new IOException("auth error"), true), "Opening/authentication failures route to setup");
-        CoreTest.check(FailureRouting.setup(new SocketTimeoutException(), false) && FailureRouting.setup(new EOFException(), false), "Network failure after opening routes to setup");
+        CoreTest.check(!FailureRouting.setup(new SocketTimeoutException(), false) && !FailureRouting.setup(new EOFException(), false), "Temporary network failure never routes to setup");
+        RetryPolicy retry = new RetryPolicy();
+        CoreTest.check(retry.nextDelay(new SocketTimeoutException(), 0) == 1000, "Retry initial network timeout");
+        CoreTest.check(retry.nextDelay(new SocketException(), 0) == 2000, "Retry uses exponential delay");
+        CoreTest.check(retry.nextDelay(new EOFException(), 100) == 4000, "Short playback does not reset retries");
+        CoreTest.check(retry.nextDelay(new UnknownHostException(), 0) == -1, "Recovery is bounded");
+        CoreTest.check(retry.nextDelay(new SocketException(), 30000) == 1000, "Sustained playback resets retry budget");
+        CoreTest.check(retry.nextDelay(new ProtectApi.HttpStatusException(503), 0) == 2000, "Service unavailable retries");
+        CoreTest.check(retry.nextDelay(new ProtectApi.HttpStatusException(403), 0) == -1, "Permission errors do not retry");
+        CoreTest.check(retry.nextDelay(new javax.net.ssl.SSLHandshakeException("bad certificate"), 0) == -1, "TLS identity errors do not retry");
+        CoreTest.check(retry.nextDelay(new IOException("unsupported codec"), 0) == -1, "Unsupported media does not retry");
         CoreTest.check(!FailureRouting.setup(new IllegalStateException("decoder"), false) && !FailureRouting.setup(new IOException("unsupported video"), false), "Decoder/media errors stay in viewer, not setup loops");
     }
 }

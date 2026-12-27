@@ -13,7 +13,7 @@ public final class ProtectPlugin implements KioskPlugin {
     private volatile CameraView view;
     private volatile SetupView setupView;
     private HaLocks locks;
-    private volatile int setupToken = -1;
+    private volatile int setupToken = -1, cameraToken = -1;
     private volatile boolean setupReturnsToViewer;
     private final Object configLock = new Object();
     private Map<String, Object> values;
@@ -29,6 +29,7 @@ public final class ProtectPlugin implements KioskPlugin {
         });
         locks.select(settings.lockEntity);
         remoteSetup = new RemoteSetupAdapter(host, this.values, this::saveRemote);
+        publishViewer(false);
         status("Open Protect doorbell to view or set up your connection");
     }
     public void configure(Map<String, Object> values) {
@@ -39,15 +40,25 @@ public final class ProtectPlugin implements KioskPlugin {
         locks.select(candidate.lockEntity);
         status("Settings saved");
     }
-    public void execute(String command, Map<String, Object> arguments) {
+    public synchronized void execute(String command, Map<String, Object> arguments) {
         if ("setup".equals(command)) { setup(""); return; } // Legacy internal alias, no separate menu action.
         if ("hide".equals(command)) { hide(); return; }
         if (!"show".equals(command)) throw new IllegalArgumentException("Unknown Protect plugin command");
+        // The host creates native views asynchronously. Track the requested
+        // overlay as well as the actual view so two consecutive events cannot
+        // tear down the pending stream. Also preserve in-progress native setup.
+        if (setupToken == generation.get()) return;
+        CameraView current = view;
+        if (cameraToken == generation.get() && (current == null || current.canReuse())) return;
+        openViewer();
+    }
+    private synchronized void openViewer() {
         Settings snapshot = settings;
         try { snapshot.requireCamera(); } catch (Exception e) { setup(Failures.describe(e, "Configure the connection before opening the viewer")); return; }
         hide();
         final int token = generation.get(); PluginHost h = host; if (h == null) return;
-        h.showOverlay("camera", OverlaySpec.fullScreen().closeOnBack(true), new OverlayFactory() {
+        cameraToken = token;
+        try { h.showOverlay("camera", OverlaySpec.fullScreen().closeOnBack(true), new OverlayFactory() {
             public View create(Context context, KsTheme theme) {
                 final CameraView[] owner = new CameraView[1];
                 CameraView created = new CameraView(context, theme, snapshot,
@@ -55,17 +66,21 @@ public final class ProtectPlugin implements KioskPlugin {
                     reason -> { if (generation.get() == token && view == owner[0]) { if (!reason.isEmpty()) remoteSetup.failed(snapshot); setup(reason, reason.isEmpty()); } },
                     (source, address) -> view == owner[0] && rememberAddress(source, address, token),
                     () -> { if (generation.get() == token && view == owner[0]) locks.toggle(); },
-                    (cameras, streams) -> { if (generation.get() == token && view == owner[0]) remoteSetup.discovered(snapshot, cameras, streams); });
+                    (cameras, streams) -> { if (generation.get() == token && view == owner[0]) remoteSetup.discovered(snapshot, cameras, streams); },
+                    ready -> { if (generation.get() == token && view == owner[0]) publishReady(token, ready); });
                 owner[0] = created;
                 if (generation.get() != token || host == null) { created.dispose(); return created; }
                 view = created; locks.refresh(); return created;
             }
             public void onDestroy(View destroyed) {
                 if (destroyed instanceof CameraView) ((CameraView) destroyed).dispose();
-                if (view == destroyed) { view = null; locks.cancelAction(); }
+                if (view == destroyed) { view = null; locks.cancelAction(); publishReady(token, false); }
             }
             public void onThemeChanged(View changed, KsTheme theme) { if (changed instanceof CameraView) ((CameraView) changed).applyTheme(theme); }
-        });
+        }); publishViewer(true); } catch (RuntimeException | LinkageError e) {
+            if (cameraToken == token) cameraToken = -1;
+            throw e;
+        }
     }
     private boolean rememberAddress(Settings source, String address, int token) {
         synchronized (configLock) {
@@ -90,7 +105,7 @@ public final class ProtectPlugin implements KioskPlugin {
     private void setup(String reason) {
         setup(reason, false);
     }
-    private void setup(String reason, boolean returnToViewer) {
+    private synchronized void setup(String reason, boolean returnToViewer) {
         hide();
         final int token = generation.get(); final int revision; final Map<String, Object> snapshot;
         setupToken = token; setupReturnsToViewer = returnToViewer;
@@ -109,7 +124,7 @@ public final class ProtectPlugin implements KioskPlugin {
                         status("Doorbell settings saved");
                     }
                     remoteSetup.configured(selected); return true;
-                }, () -> { if (setupView == owner[0]) closeSetup(token, returnToViewer); }, () -> { if (generation.get() == token && setupView == owner[0]) execute("show", java.util.Collections.emptyMap()); },
+                }, () -> { if (setupView == owner[0]) closeSetup(token, returnToViewer); }, () -> { if (generation.get() == token && setupView == owner[0]) openViewer(); },
                     () -> { if (generation.get() == token && setupView == owner[0]) hide(); }, locks);
                 owner[0] = created;
                 if (generation.get() != token || host == null) { created.dispose(); return created; }
@@ -122,22 +137,36 @@ public final class ProtectPlugin implements KioskPlugin {
             public void onThemeChanged(View changed, KsTheme theme) { if (changed instanceof SetupView) ((SetupView) changed).applyTheme(theme); }
         });
     }
-    private void closeSetup(int token, boolean returnToViewer) {
+    private synchronized void closeSetup(int token, boolean returnToViewer) {
         if (generation.get() != token) return;
-        if (returnToViewer) execute("show", java.util.Collections.emptyMap()); else hide();
+        if (returnToViewer) openViewer(); else hide();
     }
     private void status(String message) {
         PluginHost h = host; if (h == null) return;
         h.status(DisplayText.limit(message, 1000), false);
     }
-    private void hide() {
-        setupToken = -1;
+    private void publishViewer(boolean open) {
+        publishBinary("viewer_open", "Doorbell viewer open", "", open);
+        publishBinary("stream_ready", "Doorbell video ready", "connectivity", false);
+    }
+    private synchronized void publishReady(int token, boolean ready) {
+        if (cameraToken == token && generation.get() == token)
+            publishBinary("stream_ready", "Doorbell video ready", "connectivity", ready);
+    }
+    private void publishBinary(String key, String title, String deviceClass, boolean state) {
+        PluginHost h = host;
+        if (h != null) try { h.publishBinarySensor(key, title, deviceClass, state); }
+        catch (RuntimeException | LinkageError ignored) { /* Older kiosks may not support entities. */ }
+    }
+    private synchronized void hide() {
+        setupToken = -1; cameraToken = -1;
         generation.incrementAndGet(); CameraView current = view; view = null;
         if (locks != null) { locks.cancelAction(); locks.closePicker(); }
         if (current != null) { current.stopTransports(); current.post(current::dispose); }
         SetupView setup = setupView; setupView = null;
         if (setup != null) { setup.cancelWork(); setup.post(setup::dispose); }
         PluginHost h = host; if (h != null) { h.hideOverlay("camera"); h.hideOverlay("setup"); }
+        publishViewer(false);
     }
     public void onEvent(String event, Map<String, Object> payload) {
         if (event.startsWith("settings.") && remoteSetup != null) {
@@ -148,11 +177,12 @@ public final class ProtectPlugin implements KioskPlugin {
         if (locks != null) locks.event(event, payload);
         if ("overlay.closed".equals(event)) {
             if ("setup".equals(payload.get("key"))) closeSetup(setupToken, setupReturnsToViewer);
-            else if ("camera".equals(payload.get("key")) && view != null) hide();
+            else if ("camera".equals(payload.get("key")) && cameraToken == generation.get()) hide();
         }
     }
     public void stop() {
         // The SDK revokes host access before stop. Resource cleanup must not call it.
+        setupToken = -1; cameraToken = -1;
         generation.incrementAndGet(); synchronized (configLock) { host = null; configRevision++; } remoteSetup.close();
         if (locks != null) locks.stop();
         SetupView setup = setupView; setupView = null;
