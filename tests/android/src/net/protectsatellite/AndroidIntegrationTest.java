@@ -62,6 +62,7 @@ public final class AndroidIntegrationTest extends Instrumentation {
         Map<String, Object> config = new HashMap<>();
         config.put("console", "https://127.0.0.1:" + args.getString("apiPort"));
         config.put("certificatePin", args.getString("pin"));
+        config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("streamPin"));
         config.put("apiKey", "fixture-only-key"); config.put("cameraId", "fixture");
         config.put("talkEnabled", true); config.put("startMuted", false); config.put("autoClose", "Off");
         plugin = new ProtectPlugin(); plugin.start(host, config);

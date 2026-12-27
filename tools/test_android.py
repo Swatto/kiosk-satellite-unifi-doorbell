@@ -75,6 +75,7 @@ def main():
                     forwards.append(mapping)
                 process = subprocess.run([str(a) for a in (*adb, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'apiPort', fixture.api_port,
                     '-e', 'controlPort', fixture.control_port, '-e', 'pin', fixture.pin,
+                    '-e', 'streamPort', fixture.rtsp_port, '-e', 'streamPin', fixture.stream_pin,
                     f'{package}/net.protectsatellite.AndroidIntegrationTest')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, timeout=240)
                 print(process.stdout, flush=True)

@@ -69,14 +69,19 @@ class Fixture:
         self.params = [nal for nal in self.b if nal[0] & 31 in (7, 8)]
         self.audio = audio_frames()
         self.servers = []
-        key, cert = Path(path) / 'fixture.key', Path(path) / 'fixture.pem'
+        self.tls, self.pin = self.certificate(path, 'api', 'localhost')
+        self.stream_tls, self.stream_pin = self.certificate(path, 'stream', 'unifi.local')
+
+    @staticmethod
+    def certificate(path, name, subject):
+        key, cert = Path(path) / f'{name}.key', Path(path) / f'{name}.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                        '-subj', '/CN=localhost', '-keyout', str(key), '-out', str(cert)],
+                        '-subj', f'/CN={subject}', '-keyout', str(key), '-out', str(cert)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         der = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-outform', 'DER'])
-        self.pin = hashlib.sha256(der).hexdigest()
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.load_cert_chain(cert, key)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        return context, hashlib.sha256(der).hexdigest()
 
     def state(self):
         with self.lock:
@@ -134,7 +139,7 @@ class Fixture:
         class Rtsp(socketserver.BaseRequestHandler):
             def handle(self):
                 try:
-                    with fixture.tls.wrap_socket(self.request, server_side=True) as conn:
+                    with fixture.stream_tls.wrap_socket(self.request, server_side=True) as conn:
                         conn.settimeout(8)
                         self.session(conn)
                 except (OSError, EOFError):

@@ -35,7 +35,7 @@ final class RemoteSetupAdapter implements AutoCloseable {
         if (!controlsAvailable) return;
         if (!save.apply(source, Collections.singletonMap("connectionState", ready ? "validated" : "unvalidated"))) return;
         connected = ready;
-        choices("connectionState", Collections.singletonList(ready ? "validated" : "unvalidated"), Collections.singletonList(ready ? "Connected" : "Validate connection to continue"));
+        choices("connectionState", Collections.singletonList(ready ? "validated" : "unvalidated"), Collections.singletonList(ready ? "HTTPS API validated" : "Validate connection to continue"));
     }
     private void choices(String key, List<String> ids, List<String> labels) {
         if (host == null) return;
@@ -55,7 +55,7 @@ final class RemoteSetupAdapter implements AutoCloseable {
     synchronized void configured(Map<String, Object> values) {
         if (closed) return;
         Settings next = new Settings(values);
-        boolean connection = !known.console.equals(next.console) || !known.apiKey.equals(next.apiKey) || !known.certificatePin.equals(next.certificatePin);
+        boolean connection = !known.console.equals(next.console) || !known.apiKey.equals(next.apiKey) || !known.certificatePin.equals(next.certificatePin) || !known.streamCertificatePin.equals(next.streamCertificatePin);
         boolean camera = !known.cameraId.equals(next.cameraId);
         if (connection || camera) {
             end("error", "Connection or doorbell changed — validate again");
@@ -148,8 +148,8 @@ final class RemoteSetupAdapter implements AutoCloseable {
         choices("quality", qualities, qualities);
         if (ids.isEmpty()) end("error", "Protect validated, but no UniFi doorbells were returned");
         else if (run.discoveringStreams && qualities.isEmpty()) end("error", "No compatible streams. Enable an RTSPS stream in Protect, then Refresh.");
-        else end("success", run.discoveringStreams ? "Connected. Available streams: " + String.join(", ", qualities) + ". Select your preferred stream."
-            : "Connected. Found " + ids.size() + " doorbell(s). Choose one, then Refresh the stream picker.");
+        else end("success", run.discoveringStreams ? "HTTPS API validated. Available streams: " + String.join(", ", qualities) + ". Select your preferred stream."
+            : "HTTPS API validated. Found " + ids.size() + " doorbell(s). Choose one, then Refresh the stream picker.");
     }
     private void abandon() { Run old = active; active = null; if (old != null && old.controller != null) old.controller.close(); }
     private void end(String state, String message) {

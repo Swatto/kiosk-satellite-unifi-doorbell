@@ -59,17 +59,21 @@ final class SetupController implements AutoCloseable {
         publish(new State("Connection details changed — validate again", false, false, null, Collections.emptyList()));
     }
     private void cancel() { generation++; if (active != null) { active.close(); active = null; } }
-    synchronized void validate(String console, String key) {
+    synchronized void validate(String console, String key) { validate(console, key, Objects.toString(draft.get("streamCertificatePin"), "")); }
+    synchronized void validate(String console, String key, String streamPin) {
         if (closed) return; preferencesOnly = false; validated = false; cancel();
         try {
             Map<String, Object> next = new HashMap<>(draft); next.put("console", console.trim()); next.put("apiKey", key);
             // Changing the endpoint revokes any old certificate approval.
-            Map<String, Object> withoutPin = new HashMap<>(next); withoutPin.put("certificatePin", ""); withoutPin.put("certificatePinConsole", "");
+            Map<String, Object> withoutPin = new HashMap<>(next); withoutPin.put("certificatePin", ""); withoutPin.put("certificatePinConsole", ""); withoutPin.put("streamCertificatePin", "");
             Settings candidate = new Settings(withoutPin);
             if (!candidate.console.equals(new Settings(draft).console)) {
                 next.put("certificatePin", ""); next.put("certificatePinConsole", ""); next.put("cameraId", ""); next.put("cameraAddress", "");
             }
-            Settings settings = new Settings(next); settings.requireConnection(); draft = next;
+            // The native input is explicit; a previously saved pin cannot carry over.
+            if (!candidate.console.equals(new Settings(draft).console) && streamPin.equals(new Settings(draft).streamCertificatePin)) streamPin = "";
+            next.put("streamCertificatePin", streamPin);
+            Settings settings = new Settings(next); settings.requireConnection(); settings.requireStreamPin(); draft = next;
             begin(settings);
         } catch (Exception e) { publish(new State(Failures.describe(e, "Invalid connection details"), false, true, null, Collections.emptyList())); }
     }
@@ -90,7 +94,7 @@ final class SetupController implements AutoCloseable {
                 synchronized (this) {
                     if (closed || token != generation) return;
                     validated = true;
-                    publish(new State(cameras.isEmpty() ? "Connection validated, but no UniFi doorbells were returned" : "Connection validated — select a doorbell and save", false, false, null, cameras));
+                    publish(new State(cameras.isEmpty() ? "Connection validated, but no UniFi doorbells were returned" : "HTTPS API validated — select a doorbell and save", false, false, null, cameras));
                 }
             } catch (Exception e) {
                 synchronized (this) { if (!closed && token == generation) publish(new State(Failures.describe(e, "Setup failed; check the certificate, API key and permissions"), false, true, null, Collections.emptyList())); }
@@ -120,7 +124,7 @@ final class SetupController implements AutoCloseable {
     }
     synchronized void chooseQuality(String quality) {
         if (closed || state.busy || state.error || !quality.isEmpty() && !state.streams.contains(quality)) return;
-        publish(new State(quality.isEmpty() ? "Choose an enabled stream" : "Ready — save and open doorbell", false, false, null, state.cameras, state.selectedCamera, state.streams, quality));
+        publish(new State(quality.isEmpty() ? "Choose an enabled stream" : "Stream listed — TLS checked when opening; save and open doorbell", false, false, null, state.cameras, state.selectedCamera, state.streams, quality));
     }
     synchronized void chooseCamera(String cameraId) {
         if (closed || state.certificate != null) return;
@@ -139,7 +143,7 @@ final class SetupController implements AutoCloseable {
                     if (closed || token != generation) return;
                     String saved = new Settings(draft).quality, selected = streams.contains(saved) ? saved : "";
                     publish(new State(streams.isEmpty() ? "No enabled compatible streams. Enable an RTSPS stream in Protect, then validate again."
-                        : selected.isEmpty() ? "Choose an enabled stream — saved quality is unavailable" : "Ready — save and open doorbell",
+                        : selected.isEmpty() ? "Choose an enabled stream — saved quality is unavailable" : "Stream listed — TLS checked when opening; save and open doorbell",
                         false, false, null, cameras, cameraId, streams, selected));
                 }
             } catch (Exception e) {
