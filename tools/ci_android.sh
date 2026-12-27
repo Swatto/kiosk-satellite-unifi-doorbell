@@ -28,4 +28,6 @@ for attempt in $(seq 1 90); do
 done
 "$ADB" shell input keyevent 82
 "$ADB" shell wm dismiss-keyguard || true
-python3 tools/test_android.py --serial "$ANDROID_SERIAL"
+args=()
+if [[ "${PROTECT_SOAK:-0}" == 1 ]]; then args+=(--soak); fi
+python3 tools/test_android.py --serial "$ANDROID_SERIAL" "${args[@]}"

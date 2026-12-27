@@ -26,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', help='ADB device serial (required when multiple devices are connected)')
     parser.add_argument('--build-only', action='store_true', help='Compile the standalone test APK without using a device')
+    parser.add_argument('--soak', action='store_true', help='Run 15 playback cycles and record closed-process PSS/thread samples')
     options = parser.parse_args()
     sdk = Path(os.environ.get('ANDROID_HOME', os.environ.get('ANDROID_SDK_ROOT', str(Path.home() / 'android-sdk'))))
     android = sdk / 'platforms/android-35/android.jar'
@@ -76,13 +77,16 @@ def main():
                 process = subprocess.run([str(a) for a in (*adb, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'apiPort', fixture.api_port,
                     '-e', 'controlPort', fixture.control_port, '-e', 'pin', fixture.pin,
                     '-e', 'streamPort', fixture.rtsp_port, '-e', 'streamPin', fixture.stream_pin,
+                    *(['-e', 'soak', 'true'] if options.soak else []),
                     f'{package}/net.protectsatellite.AndroidIntegrationTest')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, timeout=240)
+                    text=True, timeout=360 if options.soak else 240)
                 print(process.stdout, flush=True)
                 (dest / 'instrumentation.log').write_text(process.stdout)
                 # am instrument can return exit 0 even if the test fails; require explicit success and code -1.
                 if process.returncode or 'PASS_ANDROID_INTEGRATION:' not in process.stdout or 'INSTRUMENTATION_CODE: -1' not in process.stdout or 'FAIL_ANDROID_INTEGRATION' in process.stdout:
                     raise SystemExit('Android integration test did not pass')
+                if options.soak and process.stdout.count('SOAK_SAMPLE ') != 13:
+                    raise SystemExit('Incomplete soak diagnostics (expected baseline plus 12 samples)')
                 if fixture.errors or fixture.talk_requests:
                     raise SystemExit(f'Unexpected mock server errors/talkback: {fixture.errors}; requests={fixture.talk_requests}')
                 print(f'PASS: fixture recorded {fixture.state()} (plays, active, talk requests, API requests)', flush=True)
