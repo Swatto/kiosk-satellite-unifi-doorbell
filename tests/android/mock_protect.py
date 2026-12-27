@@ -4,7 +4,6 @@
 No network service outside the host loopback, no credentials from the environment,
 no actual camera or lock. ADB reverse reaches these ports from a test device.
 """
-import contextlib
 import hashlib
 import http.server
 import json

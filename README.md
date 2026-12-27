@@ -112,8 +112,10 @@ only its validated numeric address is saved internally.
 - **Listening during Talk:** can be muted to reduce feedback.
 
 The plugin requests Android audio focus so other apps may lower or pause their
-audio. **This does not duck or mute Kiosk Satellite's built-in music.** It does
-not change saved volume levels or pause music groups.
+audio. Incoming PCM is audible only if Android grants the focus request, and it
+is silenced before focus is abandoned or changed. **This does not duck or mute
+Kiosk Satellite's built-in music.** It does not change saved volume levels or
+pause music groups.
 
 ## Optional Home Assistant door lock
 
@@ -149,8 +151,9 @@ Setup. After a terminal playback failure, Open can start a fresh session.
 With the kiosk's native entities enabled, two read-only binary sensors are
 published: **Doorbell viewer open** (the camera overlay has been requested,
 not a guarantee that it is visible above the host's other UI), and **Doorbell
-video ready** (a decoded video frame has been produced for the active session).
-The latter is off during startup, reconnecting and after failure or close.
+video ready** (a decoded video frame has been submitted to the active Android
+surface, not a guarantee of physical screen presentation). The latter is off
+during startup, decoder replacement, reconnecting and after failure or close.
 Use actual entity IDs assigned by your HA installation.
 
 ## Security and limitations
@@ -173,11 +176,13 @@ Use actual entity IDs assigned by your HA installation.
 - One selected doorbell per satellite. H.264/H.265 video and AAC-LC listening are
   supported within device capabilities. Talk uses negotiated AAC/UDP or Opus/RTP.
   Unsupported codecs or stream formats fail explicitly. There is no transcoding or SRTP support. Transient transport errors and
-  HTTP 408/429/5xx trigger at most three retries (1, 2, 4 seconds after cleanup;
+  HTTP 408/429/5xx and RTSP 500/502/503/504 trigger at most three retries
+  (1, 2, 4 seconds after cleanup;
   connection time is additional). The budget resets after 30 seconds of
   decoded video. TLS identity, permission and codec failures do not retry;
   exhausted retries stay in the viewer with an error. Reconnecting never
-  resumes a Talk session; Talk is enabled only after a decoded video frame. Opus talkback needs an Opus encoder,
+  resumes a Talk session; Talk is enabled only after the current decoder
+  produces a frame and is stopped when its parameters change. Opus talkback needs an Opus encoder,
   which stock Android only provides from Android 10; older devices report that
   limitation instead of connecting.
 - High-quality streams may exceed the device's decoder capabilities. Software
@@ -209,15 +214,6 @@ Before normal use, verify video, listening, explicit Talk, toggle-off, timeout,
 Close/Back, backgrounding and network-failure shutdown on the device. Test the
 optional lock deliberately and locally, with a safe way to regain entry.
 
-## License and acknowledgements
-
-Apache-2.0; see [LICENSE](LICENSE). SDK and build-tool provenance is documented in
-[sdk/README.md](sdk/README.md). The SDK is compile-time only; stock Kiosk Satellite
-supplies the runtime host classes.
-
-This is an independent community project, not an official Ubiquiti or Kiosk
-Satellite product. Product names and trademarks belong to their respective owners.
-
 ### Android integration and real-device validation
 
 The CI also runs a test-only Android APK with the real overlay, decoder and a
@@ -226,3 +222,12 @@ resolution changes, network interruption, reconnect and close/reopen without a
 real Protect console or microphone permission. See [the validation guide](docs/validation.md)
 for the local ADB runner, test scope, physical-device pilot checklist and results template.
 A green emulator job does not replace a real Kiosk Satellite / UniFi / HA pilot.
+
+## License and acknowledgements
+
+Apache-2.0; see [LICENSE](LICENSE). SDK and build-tool provenance is documented in
+[sdk/README.md](sdk/README.md). The SDK is compile-time only; stock Kiosk Satellite
+supplies the runtime host classes.
+
+This is an independent community project, not an official Ubiquiti or Kiosk
+Satellite product. Product names and trademarks belong to their respective owners.
