@@ -23,9 +23,32 @@ python3 tools/test_android.py --serial emulator-5554  # replace the serial for a
 
 The runner builds a fresh signed test APK, creates ephemeral loopback-only servers and uses ADB reverse for three temporary TCP ports. It restores those mappings and uninstalls only its own test APK. It refuses to overwrite an existing `net.protectsatellite.test` package; explicitly uninstall that **test** package first if a previous interrupted test left it behind. Never pass a serial for a device you do not own. `--build-only` creates the test APK without contacting a device. In CI diagnostic logs are uploaded on failure. They contain synthetic data only. The package under test runs the real plugin sources but not the installed Kiosk host or production DEX class loader.
 
+## Quick pilot before replacing the original
+
+Allow around 10–15 minutes of active testing plus configuration or network
+recovery time. This is a first check, not the full stable-release gate below.
+
+- Record actual kiosk/KS/Android ROM and Protect/camera versions, selected codec
+  and quality. Keep the previous known-good package/settings and a separately
+  verified RTSPS identity before any uninstall; follow the
+  [migration and rollback steps](../README.md#migration-and-rollback).
+  Leave the lock setting blank. Do not update either baseline during comparison.
+- Open the viewer three times per version under the same stream and conditions.
+  Compare time to the first **physically visible image**, not the readiness
+  sensor or aggregate decoder acknowledgment. Check steady playback and close.
+- Compare explicit Talk with Voice communication and, on Android 11+, raw MIC
+  on the same phrase, distance and speaker level. Use a quiet baseline and
+  repeat while listening before Talk, with mute-while-talking enabled. Verify
+  stop, mute, audio focus, background, duration limit and network/reconnect
+  behavior; no microphone must restart automatically. Do not record speech.
+- CPU/RAM observations or local metrics may be useful but are optional and
+  remain local. Do not export reports or touch a physical lock. Stop/revert
+  on privacy, playback or stability failures; use the full checklist before
+  declaring a stable release.
+
 ## Real installation pilot (required before a stable release)
 
-Use a spare kiosk first. Retain the previous known-good ZIP and settings. Install the candidate version through the normal Kiosk Satellite plugin path, and verify you can revert to the old ZIP. Keep physical door access independent of the test; leave the lock setting blank for all video/audio cases. Start with low/medium quality.
+Use a spare kiosk first. Retain the previous known-good ZIP and settings. Install the candidate using the [pre-release ZIP instructions](../README.md#release-candidate-zip-pilot) and verify you can revert to the old ZIP. Keep physical door access independent of the test; leave the lock setting blank for all video/audio cases. Start with low/medium quality.
 
 Record each observation and mark **PASS / FAIL / NOT RUN**. Failures of audio privacy, wrong lock state/operation, persistent failure to close or reconnect, crash, or loss of the normal HA dashboard are stop conditions; revert to the previous version rather than continue testing.
 
