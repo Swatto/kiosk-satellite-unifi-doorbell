@@ -89,7 +89,10 @@ final class VideoDecoder implements AutoCloseable {
             changed |= remember(nal); int t = type(nal);
             key |= hevc ? t >= 16 && t <= 23 : t == 5;
         }
-        if (changed && parameters != null) { releaseCodec(); parameters = null; }
+        if (changed && parameters != null) {
+            listener.decoderFallback(); // Invalidate before tearing down the active decoder.
+            releaseCodec(); parameters = null;
+        }
         if (parameters == null) {
             if (!complete()) return;
             detect();
@@ -112,7 +115,7 @@ final class VideoDecoder implements AutoCloseable {
     }
     boolean fallbackAfterStall() throws Exception {
         if (parameters == null || nextCandidate >= candidates.size() || closed.get()) return false;
-        startNext(); return codec != null;
+        listener.decoderFallback(); startNext(); return codec != null;
     }
     private void drain() throws Exception {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -126,7 +129,10 @@ final class VideoDecoder implements AutoCloseable {
                 if (actual.containsKey("crop-bottom")) height = actual.getInteger("crop-bottom") - actual.getInteger("crop-top") + 1;
                 listener.size(width, height);
             } else if (index >= 0) {
-                try { if (!closed.get()) rendered.run(); } finally { codec.releaseOutputBuffer(index, !closed.get()); }
+                boolean present = !closed.get() && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                    && ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0 || info.size > 0);
+                codec.releaseOutputBuffer(index, present);
+                if (present && !closed.get()) rendered.run(); // Only after successfully submitting a frame.
             }
         }
     }

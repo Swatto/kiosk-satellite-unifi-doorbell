@@ -16,19 +16,25 @@ final class MusicFocus implements AutoCloseable {
     private int mode;
     MusicFocus(Context context, Runnable lost) { manager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE); this.lost = lost; }
     static int mode(boolean listening, boolean talking) { return talking ? 2 : listening ? 1 : 0; }
-    synchronized void update(boolean listening, boolean talking) {
+    synchronized boolean update(boolean listening, boolean talking, Runnable beforeChange) {
         int next = mode(listening, talking);
-        if (next == mode) return;
-        close(); if (next == 0 || manager == null) return;
+        if (next == mode) return mode != 0;
+        beforeChange.run(); // Silence queued PCM before abandoning/changing audio focus.
+        close(); if (next == 0 || manager == null) return false;
         final AudioFocusRequest[] owner = new AudioFocusRequest[1];
         AudioFocusRequest candidate = new AudioFocusRequest.Builder(next == 2 ? AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE : AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioAttributes(new AudioAttributes.Builder().setUsage(next == 2 ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setOnAudioFocusChangeListener(change -> {
-                if (change < 0) main.post(() -> { synchronized (MusicFocus.this) { if (request == owner[0] && request != null) { close(); lost.run(); } } });
+                if (change < 0) {
+                    synchronized (MusicFocus.this) { if (!(request == owner[0] && request != null)) return; }
+                    // The view silences PCM and abandons focus; never call back while holding this lock.
+                    lost.run();
+                }
             }, main).build();
         owner[0] = candidate;
         try { if (manager.requestAudioFocus(candidate) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { request = candidate; mode = next; } }
-        catch (RuntimeException ignored) { /* Optional, host/Android policy can deny focus. Never change volume instead. */ }
+        catch (RuntimeException ignored) { /* Host/Android policy can deny focus; keep PCM silent. */ }
+        return mode != 0;
     }
     public synchronized void close() {
         AudioFocusRequest old = request; request = null; mode = 0;

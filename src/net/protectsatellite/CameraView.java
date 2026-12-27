@@ -22,6 +22,7 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
     private final Consumer<String> setupAction;
     private final TalkbackAddress.Save addressSave;
     private final java.util.function.BiConsumer<List<DiscoveredCamera>, List<String>> discovery;
+    private final Consumer<Boolean> readyChanged;
     private final FrameLayout viewport;
     private final TextureView texture;
     private final TextView status;
@@ -31,24 +32,26 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
     private String lockState = "";
     private boolean lockBusy;
     private final MusicFocus music;
-    private boolean statusError, audioInterrupted;
+    private final Object audioPolicyLock = new Object();
+    private volatile long acknowledgedGeneration = PlaybackReadiness.UNREADY;
+    private boolean statusError, audioInterrupted, recovering;
     private final TalkToggle talkState = new TalkToggle();
     private final Application application;
     private volatile StreamPlayer player;
     private volatile Talkback transmitter;
     private volatile boolean stopping;
     private boolean listeningMuted;
-    private volatile boolean disposed;
+    private volatile boolean disposed, terminalFailure;
     private final CallbackScope playbackCallbacks = new CallbackScope();
     private int videoWidth = 4, videoHeight = 3;
     private final Runnable talkTimeout = this::endTalk;
     private final IdleTimeout idleTimer;
     private final Runnable idleCheck = this::checkIdle;
 
-    CameraView(Context context, KsTheme theme, Settings settings, Runnable closeAction, Consumer<String> setupAction, TalkbackAddress.Save addressSave, Runnable toggleLock, java.util.function.BiConsumer<List<DiscoveredCamera>, List<String>> discovery) {
+    CameraView(Context context, KsTheme theme, Settings settings, Runnable closeAction, Consumer<String> setupAction, TalkbackAddress.Save addressSave, Runnable toggleLock, java.util.function.BiConsumer<List<DiscoveredCamera>, List<String>> discovery, Consumer<Boolean> readyChanged) {
         super(context); this.theme = theme; this.settings = settings; this.closeAction = closeAction; this.setupAction = setupAction; this.addressSave = addressSave; listeningMuted = settings.startMuted;
         idleTimer = new IdleTimeout(settings.autoCloseSeconds, android.os.SystemClock.uptimeMillis());
-        this.discovery = discovery;
+        this.discovery = discovery; this.readyChanged = readyChanged;
         music = new MusicFocus(context, () -> { audioInterrupted = true; listeningMuted = true; styleListen(); endTalk(); applyMute(); message("Audio interrupted — tap Listen to resume", false); });
         setBackgroundColor(Color.BLACK); setKeepScreenOn(true); setClickable(true);
         viewport = new FrameLayout(context); viewport.setClipChildren(true); addView(viewport, new LayoutParams(-1, -1, Gravity.CENTER));
@@ -65,7 +68,7 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
         talk = button(settings.talkEnabled ? "Talk" : "Talk disabled"); talk.setEnabled(settings.talkEnabled);
         talk.setContentDescription("Tap to start microphone transmission; tap again to stop. Transmission also stops at the configured time limit.");
         talk.setOnClickListener(v -> {
-            if (disposed || stopping || !settings.talkEnabled || player == null) return;
+            if (disposed || stopping || !settings.talkEnabled || !playbackReady()) return;
             TalkToggle.Action action = talkState.tap();
             if (action == TalkToggle.Action.START) beginTalk();
             else if (action == TalkToggle.Action.STOP) endTalk();
@@ -151,14 +154,15 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
         p.leftMargin = Math.round(r[0]); p.topMargin = Math.round(r[1]); p.gravity = Gravity.TOP | Gravity.LEFT; texture.setLayoutParams(p);
     }
     private void beginTalk() {
-        if (disposed || stopping || transmitter != null || !settings.talkEnabled || player == null) {
+        final StreamPlayer source = player; final long generation = acknowledgedGeneration;
+        if (disposed || stopping || transmitter != null || !settings.talkEnabled || !matchesPlayback(source, generation)) {
             talkState.finished(); updateTalkButton(); return;
         }
         audioInterrupted = false; updateTalkButton(); applyMute();
         final Talkback[] session = new Talkback[1];
         Talkback next = new Talkback(getContext(), settings, new Talkback.Listener() {
             public boolean destination(String address) {
-                return !disposed && !stopping && transmitter == session[0] && addressSave.remember(settings, address);
+                return !disposed && !stopping && matchesPlayback(source, generation) && transmitter == session[0] && addressSave.remember(settings, address);
             }
             public void status(String text, boolean error) { post(() -> {
                 if (!disposed && !stopping && transmitter == session[0] && talkState.active()) {
@@ -166,7 +170,7 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
                 }
             }); }
             public void microphoneActive() { post(() -> {
-                if (!disposed && !stopping && transmitter == session[0]) { talkState.microphoneActive(); updateTalkButton(); }
+                if (!disposed && !stopping && matchesPlayback(source, generation) && transmitter == session[0]) { talkState.microphoneActive(); updateTalkButton(); }
             }); }
             public void finished() { post(() -> {
                 if (transmitter != session[0]) return;
@@ -175,7 +179,7 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
             }); }
         });
         session[0] = next; transmitter = next;
-        if (stopping) { next.close(); talkState.finished(); transmitter = null; updateTalkButton(); return; }
+        if (stopping || !matchesPlayback(source, generation)) { next.close(); talkState.finished(); transmitter = null; updateTalkButton(); applyMute(); return; }
         postDelayed(talkTimeout, settings.talkLimit * 1000L); next.start();
     }
     private void endTalk() {
@@ -191,28 +195,58 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
         talk.setBackgroundTintList(null); talk.setBackground(ThemeUi.surface(theme, "surfaceContainerHigh", 100));
         icon(talk, "mdi:microphone", settings.talkEnabled ? talkState.label() : "Talk disabled", android.R.drawable.ic_btn_speak_now);
         if (settings.talkEnabled) colorButton(talk, highlighted);
-        talk.setEnabled(settings.talkEnabled && player != null && !talkState.stopping() && !disposed && !stopping);
+        talk.setEnabled(settings.talkEnabled && playbackReady() && !talkState.stopping() && !disposed && !stopping);
         talk.setContentDescription(talkState.active() ? "Microphone session enabled. Tap to stop transmitting." : "Tap to start microphone transmission.");
         scheduleIdle();
     }
+    private boolean matchesPlayback(StreamPlayer source, long generation) {
+        return source != null && player == source && acknowledgedGeneration == generation && source.isReady(generation);
+    }
+    private boolean playbackReady() { return matchesPlayback(player, acknowledgedGeneration); }
+    private void markNotReady() { acknowledgedGeneration = PlaybackReadiness.UNREADY; readyChanged.accept(false); }
     private void applyMute() {
-        if (player != null) player.setMuted(listeningMuted || talkState.active() && settings.muteWhileTalking);
-        if (disposed || stopping || audioInterrupted || player == null) music.close(); else music.update(!listeningMuted, talkState.active() || talkState.stopping());
+        synchronized (audioPolicyLock) {
+            StreamPlayer current = player;
+            if (current == null || disposed || stopping || audioInterrupted) {
+                if (current != null) current.setAudible(false);
+                music.close(); return;
+            }
+            boolean talking = talkState.active() || talkState.stopping();
+            // Audio can precede video. Preserve listening, but do not output PCM if focus is denied.
+            ListeningPolicy.apply(!listeningMuted, talking, settings.muteWhileTalking, current::setAudible, music::update);
+        }
     }
     public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
         if (disposed || stopping) return;
-        final long token = playbackCallbacks.next();
+        terminalFailure = false; recovering = false;
+        final long token = playbackCallbacks.next(); markNotReady();
         StreamPlayer previous = player; player = null; if (previous != null) { previous.close(); endTalk(); }
         StreamPlayer next = new StreamPlayer(settings, new Surface(st), new StreamPlayer.Listener() {
             public void status(String text, boolean error) { postPlayback(token, () -> showMessage(text, error)); }
             public void discovered(List<DiscoveredCamera> cameras, List<String> streams) { playbackCallbacks.run(token, () -> { if (!disposed && !stopping) discovery.accept(cameras, streams); }); }
             public void size(int width, int height) { postPlayback(token, () -> { videoWidth = width; videoHeight = height; layoutImage(); }); }
-            public void failed() { stopTalkForPlayback(token); postPlayback(token, () -> { playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); music.close(); talk.setEnabled(false); }); }
+            public void failed() { stopTalkForPlayback(token); postPlayback(token, () -> { terminalFailure = true; markNotReady(); playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); talk.setEnabled(false); }); }
             public void connectionFailed(String reason) {
                 stopTalkForPlayback(token);
                 postPlayback(token, () -> { dispose(); setupAction.accept(reason); });
             }
-            public void decoderFallback() { stopTalkForPlayback(token); postPlayback(token, () -> endTalk()); }
+            public void retrying(String reason, long delayMs) {
+                stopTalkForPlayback(token);
+                postPlayback(token, () -> {
+                    recovering = true; markNotReady(); endTalk();
+                    showMessage("Reconnecting in " + (delayMs / 1000) + "s — " + reason, true);
+                });
+            }
+            public void ready(long generation) {
+                postPlayback(token, () -> {
+                    StreamPlayer current = player;
+                    if (current == null || !current.isReady(generation)) return; // A queued ready event may have become stale.
+                    acknowledgedGeneration = generation;
+                    if (recovering) { recovering = false; statusError = false; status.setVisibility(GONE); }
+                    readyChanged.accept(true); updateTalkButton(); applyMute();
+                });
+            }
+            public void decoderFallback() { stopTalkForPlayback(token); postPlayback(token, () -> { markNotReady(); endTalk(); }); }
         });
         player = next; if (stopping) next.close(); applyMute(); next.start(); layoutImage(); updateTalkButton();
     }
@@ -220,13 +254,14 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
     private void stopTalkForPlayback(long token) { playbackCallbacks.run(token, () -> { Talkback current = transmitter; if (current != null) current.close(); }); }
     public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {}
     public void onSurfaceTextureUpdated(SurfaceTexture st) {}
-    public boolean onSurfaceTextureDestroyed(SurfaceTexture st) { playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); music.close(); return true; }
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture st) { markNotReady(); playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); return true; }
     @Override protected void onDetachedFromWindow() { dispose(); super.onDetachedFromWindow(); }
-    @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus); if (!focus && music != null) { audioInterrupted = true; listeningMuted = true; styleListen(); endTalk(); music.close(); } }
+    @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus); if (!focus && music != null) { audioInterrupted = true; listeningMuted = true; styleListen(); endTalk(); } }
     @Override protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (visibility != View.VISIBLE && status != null && !disposed) { dispose(); closeAction.run(); }
     }
+    boolean canReuse() { return !disposed && !stopping && !terminalFailure; }
     void dispose() {
         if (disposed) return; disposed = true; stopTransports(); endTalk();
         removeCallbacks(idleCheck);
@@ -238,8 +273,11 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
     void stopTransports() {
         stopping = true;
         playbackCallbacks.next();
-        music.close();
         Talkback t = transmitter; if (t != null) t.close();
+        synchronized (audioPolicyLock) {
+            StreamPlayer p = player; if (p != null) p.setAudible(false);
+            music.close();
+        }
         StreamPlayer p = player; if (p != null) p.close();
     }
     public void onActivityPaused(Activity activity) { stopTransports(); post(() -> { if (!disposed) { dispose(); closeAction.run(); } }); }

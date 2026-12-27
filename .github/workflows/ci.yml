@@ -1,0 +1,64 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+      - name: Install Android build tools
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Test
+        run: python3 tools/test.py
+      - name: Build
+        run: python3 tools/build.py --android-platform 35
+      - name: Save candidate package (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: protect-camera-candidate
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/kiosk-satellite-plugin.json
+          if-no-files-found: error
+  android-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+      - name: Install emulator, tools and synthetic-media encoder
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+      - name: Enable emulator hardware acceleration
+        run: |
+          test -e /dev/kvm
+          # The hosted runner is disposable. Grant the invoking runner user
+          # access synchronously; udev trigger alone can race the permission check.
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Run real Android integration tests (synthetic Protect fixture)
+        run: bash tools/ci_android.sh
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-integration-diagnostics
+          path: |
+            build/android-integration/*.log
+          if-no-files-found: ignore

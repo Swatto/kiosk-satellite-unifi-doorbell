@@ -3,6 +3,7 @@ package net.protectsatellite;
 
 import java.util.*;
 import java.util.concurrent.atomic.*;
+import java.util.concurrent.*;
 import me.jxl.kiosk.plugins.PluginHost;
 
 /** Fake host only. No Home Assistant connection or physical lock control. */
@@ -59,7 +60,8 @@ final class HaLocksTest {
         locks.event("ks.ha.entity.lock.front", snapshot("available", "locked"));
         CoreTest.check(state.get().isEmpty() && host.sent.size() == 2 && host.removed.contains("ha.entity.lock.front"), "Changing entity revokes late callbacks and old feed");
         AtomicReference<List<HaLocks.Choice>> choices = new AtomicReference<>();
-        locks.openPicker((list, error) -> choices.set(list)); String oldKey = host.pickerKey;
+        HaLocks.Picker oldPicker = (list, error) -> choices.set(list);
+        locks.openPicker(oldPicker); String oldKey = host.pickerKey;
         CoreTest.check(host.pickerMessage.get("type").equals("render_template") && host.pickerMessage.get("template").equals(HaLocks.PICKER_TEMPLATE), "Native picker uses a narrow bounded lock-name template, not get_states");
         Map<String, Object> event = Map.of("type", "event", "event", Map.of("result", "[{\"id\":\"lock.front\",\"name\":\"Front\\nDoor\"},{\"id\":\"light.bad\",\"name\":\"No\"},{\"id\":\"lock.front\",\"name\":\"Duplicate\"}]"));
         locks.event("ks.ha.subscription." + oldKey, event);
@@ -68,9 +70,40 @@ final class HaLocksTest {
         CoreTest.check(choices.get().size() == 1 && choices.get().get(0).id.equals("lock.second"), "Picker also accepts HA's parsed template list format");
         locks.closePicker(); choices.set(null); locks.event("ks.ha.subscription." + oldKey, event);
         CoreTest.check(choices.get() == null && host.removed.contains(oldKey), "Closed picker discards late events");
-        locks.openPicker((list, error) -> choices.set(list)); locks.event("ks.ha.subscription." + oldKey, event);
+        HaLocks.Picker newPicker = (list, error) -> choices.set(list);
+        locks.openPicker(newPicker); locks.event("ks.ha.subscription." + oldKey, event);
         CoreTest.check(choices.get() == null && !host.pickerKey.equals(oldKey), "Reopened picker cannot receive old subscription results");
+        String newKey = host.pickerKey;
+        locks.closePicker(oldPicker); locks.event("ks.ha.subscription." + newKey, event);
+        CoreTest.check(choices.get() != null && !host.removed.contains(newKey), "Old setup disposal cannot close a new view's picker");
+        locks.closePicker(newPicker); choices.set(null); locks.event("ks.ha.subscription." + newKey, event);
+        CoreTest.check(choices.get() == null && host.removed.contains(newKey), "Owning setup can close its own picker");
         locks.stop(); host.picker.onResult(false, null, "gone"); locks.toggle();
         CoreTest.check(host.sent.size() == 2 && choices.get() == null, "Stopped plugin never calls host or delivers pending results");
+        timeoutTest();
+    }
+    private static void timeoutTest() throws Exception {
+        Host host = new Host();
+        AtomicBoolean busy = new AtomicBoolean();
+        CountDownLatch timeout = new CountDownLatch(1);
+        AtomicReference<String> state = new AtomicReference<>("");
+        HaLocks locks = new HaLocks(host, new HaLocks.Listener() {
+            public void changed(String value, boolean waiting) { busy.set(waiting); state.set(value); }
+            public void error(String error) { if (error.contains("timed out")) timeout.countDown(); }
+        }, 150);
+        try {
+            locks.select("lock.front");
+            locks.event("ks.ha.entity.lock.front", snapshot("available", "locked"));
+            locks.toggle(); host.read.onResult(true, snapshot("available", "locked"), null);
+            host.call.onResult(true, null, null);
+            locks.event("ks.ha.entity.lock.front", snapshot("available", "locked"));
+            CoreTest.check(timeout.await(3, TimeUnit.SECONDS), "Unconfirmed lock action expires");
+            // Acquire the lock monitor after timeout to ensure the refresh request is registered.
+            synchronized (locks) {
+                CoreTest.check(!busy.get() && state.get().isEmpty() && host.sent.size() == 1, "Timeout clears busy, hides stale state, and never retries a service");
+                host.read.onResult(true, snapshot("available", "unlocked"), null);
+            }
+            CoreTest.check(state.get().equals("unlocked"), "Timeout refresh restores confirmed state");
+        } finally { locks.stop(); }
     }
 }

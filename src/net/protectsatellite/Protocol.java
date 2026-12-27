@@ -12,6 +12,10 @@ final class Protocol {
         final Map<String, String> headers = new HashMap<>();
         byte[] body;
     }
+    static final class RtspStatusException extends IOException {
+        final int code;
+        RtspStatusException(int code) { super("RTSP request rejected (status " + code + ")"); this.code = code; }
+    }
     static Message read(InputStream in) throws IOException {
         int first = in.read(); if (first < 0) throw new EOFException("Stream disconnected");
         Message m = new Message();
@@ -72,38 +76,62 @@ final class Protocol {
     }
     static final class H264 {
         private final ByteArrayOutputStream frame = new ByteArrayOutputStream();
-        private boolean fragment;
-        private int previous = -1;
+        private boolean fragment, damaged;
+        private int previous = -1, fragmentHeader;
         private long timestamp = -1;
         byte[] accept(Rtp p) throws IOException {
-            if (previous >= 0 && p.sequence != ((previous + 1) & 65535)) { reset(); }
+            boolean newTimestamp = timestamp != p.timestamp;
+            boolean gap = previous >= 0 && p.sequence != ((previous + 1) & 65535);
             previous = p.sequence;
-            if (timestamp != p.timestamp) { frame.reset(); fragment = false; timestamp = p.timestamp; }
-            if (p.length == 0) return null;
+            if (newTimestamp) { frame.reset(); fragment = false; damaged = false; timestamp = p.timestamp; }
+            // A missing packet may be the first slice of the new timestamp.
+            // Drop this access unit too; recover at a contiguous timestamp boundary.
+            if (gap) damage();
+            if (damaged) return null;
+            if (p.length == 0) { damage(); return null; }
             byte[] b = p.data; int off = p.offset, end = off + p.length, type = b[off] & 31;
-            if (type >= 1 && type <= 23) { start(); append(b, off, p.length); }
-            else if (type == 24) {
+            if (type >= 1 && type <= 23) {
+                if (fragment) { damage(); return null; }
+                start(); append(b, off, p.length);
+            } else if (type == 24) {
+                if (fragment) { damage(); return null; }
                 int at = off + 1;
+                if (at == end) throw new IOException("Empty H264 aggregation");
                 while (at < end) {
                     if (at + 2 > end) throw new IOException("Invalid H264 aggregation");
                     int n = u16(b, at); at += 2;
                     if (n == 0 || at + n > end) throw new IOException("Invalid H264 aggregation length");
+                    int nested = b[at] & 31;
+                    if (nested == 0 || nested > 23) throw new IOException("Invalid aggregated H264 NAL type");
                     start(); append(b, at, n); at += n;
                 }
             } else if (type == 28) {
                 if (p.length < 3) throw new IOException("Invalid H264 fragment");
-                int header = b[off + 1] & 255;
-                if ((header & 128) != 0) { fragment = true; start(); frame.write((b[off] & 0xe0) | (header & 31)); }
-                if (!fragment) return null;
+                int header = b[off + 1] & 255, originalType = header & 31;
+                boolean begins = (header & 128) != 0, ends = (header & 64) != 0;
+                // RFC 6184: the reserved bit is transmitted as zero, but receivers ignore it.
+                if (originalType == 0 || originalType > 23 || begins && ends)
+                    throw new IOException("Invalid H264 fragment header");
+                int reconstructed = (b[off] & 0xe0) | originalType;
+                if (begins) {
+                    if (fragment) { damage(); return null; }
+                    fragment = true; fragmentHeader = reconstructed;
+                    start(); append(new byte[] {(byte) reconstructed}, 0, 1);
+                } else if (!fragment) { damage(); return null; }
+                if (fragmentHeader != reconstructed) { damage(); return null; }
                 append(b, off + 2, p.length - 2);
-                if ((header & 64) != 0) fragment = false;
+                if (ends) fragment = false;
             } else throw new IOException("Unsupported H264 RTP packetization");
-            if (!p.marker || fragment) return null;
+            if (p.marker && fragment) { damage(); return null; }
+            if (!p.marker) return null;
             byte[] accessUnit = frame.toByteArray(); frame.reset(); return accessUnit;
         }
-        private void start() { frame.write(0); frame.write(0); frame.write(0); frame.write(1); }
-        private void append(byte[] b, int o, int n) throws IOException { if (frame.size() + n > MAX_FRAME) { reset(); throw new IOException("H264 frame exceeds safety limit"); } frame.write(b, o, n); }
-        private void reset() { frame.reset(); fragment = false; timestamp = -1; }
+        private void start() throws IOException { append(new byte[] {0, 0, 0, 1}, 0, 4); }
+        private void append(byte[] b, int o, int n) throws IOException {
+            if (frame.size() + n > MAX_FRAME) { damage(); throw new IOException("H264 frame exceeds safety limit"); }
+            frame.write(b, o, n);
+        }
+        private void damage() { frame.reset(); fragment = false; damaged = true; }
     }
     /** RFC 7798 single NAL, AP and FU; non-interleaved mode without DON fields. */
     static final class H265 {
@@ -116,7 +144,9 @@ final class Protocol {
             boolean gap = previous >= 0 && p.sequence != ((previous + 1) & 65535);
             previous = p.sequence;
             if (newTimestamp) { frame.reset(); fragment = false; damaged = false; timestamp = p.timestamp; }
-            if (gap && !newTimestamp) damage();
+            // A missing packet may be the first slice of the new timestamp.
+            // Drop this access unit too; recover at a contiguous timestamp boundary.
+            if (gap) damage();
             if (damaged) return null;
             if (p.length < 2) throw new IOException("Truncated H265 NAL header");
             byte[] b = p.data; int off = p.offset, end = off + p.length;

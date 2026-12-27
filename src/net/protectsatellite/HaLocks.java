@@ -2,6 +2,7 @@
 package net.protectsatellite;
 
 import java.util.*;
+import java.util.concurrent.*;
 import me.jxl.kiosk.plugins.PluginHost;
 import org.json.*;
 
@@ -20,12 +21,24 @@ final class HaLocks {
     private int revision, pickerRevision;
     private long eventRevision;
     private boolean subscribed, busy;
+    private final long actionTimeoutMs;
+    private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "protect-lock-deadline"); t.setDaemon(true); return t;
+    });
+    private ScheduledFuture<?> deadline;
     private Picker picker;
     private String pickerKey = "";
     private static final String PICKER = "protect_lock_picker";
     static final String PICKER_TEMPLATE = "{% set n = namespace(rows=[]) %}{% for e in (states.lock | sort(attribute='entity_id') | list)[:64] %}"
         + "{% set n.rows = n.rows + [{'id': e.entity_id, 'name': e.name[:80]}] %}{% endfor %}{{ n.rows | to_json }}";
-    HaLocks(PluginHost host, Listener listener) { this.host = host; this.listener = listener; }
+    HaLocks(PluginHost host, Listener listener) { this(host, listener, 10000); }
+    HaLocks(PluginHost host, Listener listener, long actionTimeoutMs) {
+        this.host = host; this.listener = listener; this.actionTimeoutMs = actionTimeoutMs;
+    }
+    private void clearAction() {
+        revision++; busy = false;
+        if (deadline != null) { deadline.cancel(false); deadline = null; }
+    }
     static boolean valid(String id) { return id != null && id.length() <= 255 && id.matches("lock\\.[a-z0-9_]+"); }
     static String known(Object snapshot) {
         if (!(snapshot instanceof Map)) return "";
@@ -35,7 +48,7 @@ final class HaLocks {
     }
     static String service(String state) { return "locked".equals(state) ? "unlock" : "unlocked".equals(state) ? "lock" : ""; }
     synchronized void select(String id) {
-        revision++; eventRevision++; busy = false; state = "";
+        clearAction(); eventRevision++; state = "";
         if (host != null && subscribed) try { host.unsubscribe("ha.entity." + entity); } catch (RuntimeException ignored) {}
         subscribed = false; entity = valid(id) ? id : ""; publish();
         if (host != null && !entity.isEmpty()) try { host.subscribe("ha.entity." + entity); subscribed = true; }
@@ -47,7 +60,7 @@ final class HaLocks {
         if (host == null) return;
         if (!entity.isEmpty() && name.equals("ks.ha.entity." + entity)) {
             String next = known(payload); eventRevision++;
-            if (!next.equals(state) || next.isEmpty()) busy = false;
+            if (busy && (!next.equals(state) || next.isEmpty())) clearAction();
             state = next; publish();
         }
         if (name.equals("ks.ha.subscription." + pickerKey) && picker != null) {
@@ -82,22 +95,29 @@ final class HaLocks {
             });
         } catch (RuntimeException ignored) { callback.result(Collections.emptyList(), "HA lock picker is not supported by this kiosk"); }
     }
+    /** An old native setup view must never unsubscribe the replacement view's picker. */
+    synchronized void closePicker(Picker expected) { if (expected != null && picker == expected) closePicker(); }
     synchronized void closePicker() {
         pickerRevision++; Picker old = picker; picker = null; String key = pickerKey; pickerKey = "";
         if (old != null && host != null) try { host.haUnsubscribe(key); } catch (RuntimeException ignored) {}
     }
-    synchronized void cancelAction() { revision++; busy = false; publish(); }
+    synchronized void cancelAction() { clearAction(); publish(); }
     synchronized void toggle() {
         if (host == null || entity.isEmpty() || state.isEmpty() || busy) return;
-        busy = true; publish(); final int token = revision; final String id = entity, expected = state;
+        busy = true; final int token = ++revision; final String id = entity, expected = state;
         final long before = eventRevision;
+        deadline = deadlines.schedule(() -> expireAction(token, id), actionTimeoutMs, TimeUnit.MILLISECONDS);
+        publish();
         try {
             host.executeCommand("getHaEntityState", Collections.singletonMap("entityId", id), (ok, data, error) -> {
                 synchronized (HaLocks.this) {
                     if (host == null || token != revision) return;
                     // Do not invert a newly changed lock or trust an old snapshot.
                     if (!ok || !expected.equals(known(data)) || before != eventRevision || !expected.equals(state)) {
-                        busy = false; if (!ok || known(data).isEmpty()) state = ""; publish();
+                        clearAction();
+                        if (!ok || known(data).isEmpty()) state = "";
+                        else if (before == eventRevision) state = known(data);
+                        publish();
                         listener.error("Lock status changed or is unavailable; no command sent"); return;
                     }
                     Map<String, Object> message = new HashMap<>(); message.put("type", "call_service"); message.put("domain", "lock"); message.put("service", service(expected));
@@ -105,7 +125,7 @@ final class HaLocks {
                     try { host.haCall(message, (sent, result, failure) -> {
                         synchronized (HaLocks.this) {
                             if (host == null || token != revision) return;
-                            if (!sent) { busy = false; state = ""; publish(); listener.error("Lock command failed or outcome is unconfirmed; check Home Assistant. Not retried."); }
+                            if (!sent) fail("Lock command failed or outcome is unconfirmed; check Home Assistant. Not retried.");
                             // Success is not a confirmed lock state: wait for the subscription.
                         }
                     }); } catch (RuntimeException ignored) { fail("Lock control is unavailable; check Home Assistant"); }
@@ -113,7 +133,22 @@ final class HaLocks {
             });
         } catch (RuntimeException ignored) { fail("Cannot verify lock status; no command sent"); }
     }
-    private void fail(String message) { busy = false; state = ""; publish(); listener.error(message); }
+    private synchronized void expireAction(int token, String id) {
+        if (host == null || revision != token || !busy) return;
+        clearAction(); state = ""; publish();
+        listener.error("Lock confirmation timed out; refreshing state. Command not retried.");
+        final int refreshToken = revision;
+        final long before = eventRevision;
+        try {
+            host.executeCommand("getHaEntityState", Collections.singletonMap("entityId", id), (ok, data, error) -> {
+                synchronized (HaLocks.this) {
+                    if (host == null || refreshToken != revision || before != eventRevision) return;
+                    state = ok ? known(data) : ""; publish();
+                }
+            });
+        } catch (RuntimeException ignored) { /* Remain unavailable until a new subscription event. */ }
+    }
+    private void fail(String message) { clearAction(); state = ""; publish(); listener.error(message); }
     // Host access is already revoked at plugin stop.
-    synchronized void stop() { revision++; pickerRevision++; picker = null; host = null; state = ""; busy = false; }
+    synchronized void stop() { clearAction(); deadlines.shutdownNow(); pickerRevision++; picker = null; host = null; state = ""; }
 }

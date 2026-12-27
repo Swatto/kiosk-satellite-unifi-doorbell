@@ -36,6 +36,8 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
     private TextView initialProblem;
     private boolean updatingStreams;
     private boolean disposed;
+    private boolean cancelled;
+    private HaLocks.Picker ownPicker;
     private boolean gatingShown;
     SetupView(Context context, KsTheme theme, Map<String, Object> values, String reason, SetupController.Save apply, Runnable closeAction, Runnable savedAction, Runnable backgroundAction, HaLocks locks) {
         super(context); this.theme = theme; this.closeAction = closeAction; this.savedAction = savedAction; this.backgroundAction = backgroundAction; this.locks = locks;
@@ -92,7 +94,7 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         Button loadLocks = button("Choose from Home Assistant locks"); door.addView(loadLocks);
         loadLocks.setOnClickListener(v -> {
             lockStatus.setText("Loading locks…");
-            locks.openPicker((found, error) -> post(() -> {
+            openLockPicker((found, error) -> post(() -> {
                 if (disposed) return;
                 if (!error.isEmpty()) { lockStatus.setText(error); return; }
                 String selected = Objects.toString(preferences.get("lockEntity"), "");
@@ -260,10 +262,17 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         render(controller.state());
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
-    void cancelWork() { controller.close(); }
-    void dispose() { if (disposed) return; disposed = true; controller.close(); locks.closePicker(); key.setText(""); if (application != null) application.unregisterActivityLifecycleCallbacks(this); }
+    private synchronized void openLockPicker(HaLocks.Picker picker) {
+        if (cancelled) return;
+        ownPicker = picker; locks.openPicker(picker);
+    }
+    private synchronized void cancelPicker() {
+        cancelled = true; locks.closePicker(ownPicker); ownPicker = null;
+    }
+    void cancelWork() { cancelPicker(); controller.close(); }
+    void dispose() { if (disposed) return; disposed = true; cancelWork(); key.setText(""); if (application != null) application.unregisterActivityLifecycleCallbacks(this); }
     @Override protected void onDetachedFromWindow() { dispose(); super.onDetachedFromWindow(); }
-    public void onActivityPaused(Activity a) { controller.close(); post(() -> { dispose(); backgroundAction.run(); }); }
+    public void onActivityPaused(Activity a) { cancelWork(); post(() -> { dispose(); backgroundAction.run(); }); }
     public void onActivityStopped(Activity a) { onActivityPaused(a); }
     public void onActivityDestroyed(Activity a) { onActivityPaused(a); }
     public void onActivityCreated(Activity a, Bundle state) {}
