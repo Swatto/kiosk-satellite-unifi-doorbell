@@ -23,6 +23,18 @@ python3 tools/test_android.py --serial emulator-5554  # replace the serial for a
 
 The runner builds a fresh signed test APK, creates ephemeral loopback-only servers and uses ADB reverse for three temporary TCP ports. It restores those mappings and uninstalls only its own test APK. It refuses to overwrite an existing `net.protectsatellite.test` package; explicitly uninstall that **test** package first if a previous interrupted test left it behind. Never pass a serial for a device you do not own. `--build-only` creates the test APK without contacting a device. In CI diagnostic logs are uploaded on failure. They contain synthetic data only. The package under test runs the real plugin sources but not the installed Kiosk host or production DEX class loader.
 
+### Deterministic stress simulation (same Android lane)
+
+After the basic fixture checks, three extra open/close cycles exercise repeated
+show, rapid listening permission changes, late overlay closure, AAC/video split
+across separate TLS writes and one deliberate connection drop/recovery. The
+fixture checks exact logical attempts/success/retry deltas, old output silence,
+zero active sessions after each close, no Talk POST and no HA calls. The existing
+240-second instrumentation timeout bounds the run. Separate TLS writes exercise
+partial-read handling but do not guarantee a particular TCP segmentation. These
+checks use generated silence and artificial frames, not a physical kiosk or
+measured hardware performance. No microphone permission is declared.
+
 ## Quick pilot before replacing the original
 
 Allow around 10–15 minutes of active testing plus configuration or network

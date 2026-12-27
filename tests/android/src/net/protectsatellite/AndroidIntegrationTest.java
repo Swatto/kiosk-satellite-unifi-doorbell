@@ -210,6 +210,58 @@ public final class AndroidIntegrationTest extends Instrumentation {
         check(host.metric("playback_attempts") == 4 && host.metric("playback_ready") == 2 && host.metric("playback_timeout") == 0, "TLS rejection is failure, not readiness or timeout");
         plugin.execute("hide", Collections.emptyMap()); main(() -> host.detach(activity));
         check(counter(2) == 0, "Failure never starts microphone");
+        config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("streamPin"));
+        plugin.configure(config);
+        stressCycles();
+    }
+
+    /** Bounded deterministic repeat of the real overlay, decoder and loopback transport. */
+    private void stressCycles() throws Exception {
+        await("Before stress, no old transport", () -> counter(1) == 0, 10000);
+        refreshMetrics();
+        double attempts = host.metric("playback_attempts"), ready = host.metric("playback_ready");
+        double failed = host.metric("playback_failed"), cancelled = host.metric("playback_cancelled");
+        double retries = host.metric("playback_retry_scheduled");
+        Host.Request previous = null;
+        for (int cycle = 0; cycle < 3; cycle++) {
+            phase("split"); int before = counter(0);
+            show(); Host.Request request = host.latest; show(); show();
+            check(host.latest == request && request != previous, "Stress duplicate show keeps one new logical request");
+            if (previous != null) plugin.onEvent("overlay.closed", Collections.singletonMap("key", previous.key));
+            check(host.latest == request && host.reading("viewer_open"), "Stress prior close cannot cancel next request");
+            main(() -> host.attach(activity, request));
+            await("Stress split transport video ready", () -> counter(0) == before + 1 && host.reading("stream_ready") && talkEnabled(), 15000);
+            StreamPlayer current = player(); AudioGate<?> gate = audioGate(current);
+            check(gate.grant() == 0 && audioOutput(gate) == null, "Stress starts muted on each new viewer");
+            main(this::tapListen); await("Stress fresh listening accepts PCM", () -> playingAudio(gate), 10000);
+            Object old = audioOutput(gate); long grant = gate.grant();
+            main(() -> {
+                // Two rapid permission cycles, without giving the worker time to settle.
+                for (int i = 0; i < 2; i++) { tapListen(); check(gate.grant() == 0 && audioOutput(gate) == null, "Stress immediate mute revocation"); tapListen(); }
+            });
+            await("Stress fresh grant accepts PCM", () -> playingAudio(gate) && audioOutput(gate) != old, 10000);
+            check(gate.grant() != grant && !outputPlaying(gate, old), "Stress superseded output stays silent");
+            show(); check(host.latest == request && counter(0) == before + 1 && host.reading("stream_ready"), "Stress mute toggles and duplicate show preserve connection");
+            if (cycle == 1) {
+                phase("drop");
+                await("Stress interruption invalidates readiness", () -> !host.reading("stream_ready") && !talkEnabled(), 10000);
+                await("Stress one reconnect", () -> counter(0) == before + 2, 15000);
+                phase("split");
+                await("Stress reconnect recovers video", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+                check(host.latest == request, "Stress reconnect retains logical request");
+            }
+            plugin.execute("hide", Collections.emptyMap());
+            check(gate.grant() == 0 && audioOutput(gate) == null && !host.reading("viewer_open") && !host.reading("stream_ready"), "Stress hide revokes output/readiness immediately");
+            main(() -> host.detach(activity));
+            await("Stress transport drains after close", () -> counter(1) == 0, 10000);
+            previous = request;
+        }
+        refreshMetrics();
+        check(host.metric("playback_attempts") == attempts + 3 && host.metric("playback_ready") == ready + 3
+            && host.metric("playback_failed") == failed && host.metric("playback_cancelled") == cancelled,
+            "Stress logical metrics exact despite transport retries and duplicate shows");
+        check(host.metric("playback_retry_scheduled") == retries + 1, "Stress counts one deliberate retry");
+        check(counter(1) == 0 && counter(2) == 0 && host.lockCalls.get() == 0, "Stress leaves no transports, Talk POST or HA calls");
     }
 
     // Inspect the real player/audio gate only in this synthetic fixture. No
@@ -310,6 +362,8 @@ public final class AndroidIntegrationTest extends Instrumentation {
         final Map<String, Double> metrics = new ConcurrentHashMap<>();
         @Override public void publishSensor(String key, String name, Map<String, Object> metadata, Double value) { metrics.put(key, value); }
         double metric(String key) { return metrics.getOrDefault(key, -1.0); }
+        final java.util.concurrent.atomic.AtomicInteger lockCalls = new java.util.concurrent.atomic.AtomicInteger();
+        @Override public void haCall(Map<String, Object> message, CommandCallback callback) { lockCalls.incrementAndGet(); throw new AssertionError("Fixture must never call HA"); }
         volatile String status = "";
         @Override public void showOverlay(String key, OverlaySpec spec, OverlayFactory factory) { latest = new Request(key, factory); }
         @Override public void hideOverlay(String key) { Request current = latest; if (current != null && current.key.equals(key)) latest = null; }

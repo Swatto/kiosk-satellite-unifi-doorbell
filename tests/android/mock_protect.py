@@ -92,7 +92,7 @@ class Fixture:
             if value == 'drop':
                 self.epoch += 1
                 self.phase = 'hold'
-            elif value in ('hold', 'a', 'params', 'b'):
+            elif value in ('hold', 'a', 'params', 'b', 'split'):
                 self.phase = value
             else:
                 raise ValueError('unknown fixture command')
@@ -207,12 +207,21 @@ class Fixture:
                             # Keep sending silent AAC even before video/while holding a keyframe.
                             audio = fixture.audio[ai % len(fixture.audio)]
                             payload = struct.pack('!HH', 16, len(audio) << 3) + audio
-                            conn.sendall(rtp(2, payload, aseq, astamp, True))
+                            packet = rtp(2, payload, aseq, astamp, True)
+                            if phase == 'split':
+                                # Separate TLS writes across interleaved header/body.
+                                conn.sendall(packet[:3]); time.sleep(.002); conn.sendall(packet[3:])
+                            else:
+                                conn.sendall(packet)
                             aseq += 1; astamp += 1024; ai += 1
-                            nals = fixture.a if phase == 'a' else fixture.b if phase == 'b' else (
+                            nals = fixture.a if phase == 'a' else fixture.b if phase in ('b', 'split') else (
                                 fixture.params if phase == 'params' and last != phase else [])
                             for index, nal in enumerate(nals):
-                                conn.sendall(rtp(0, nal, seq, stamp, index == len(nals) - 1))
+                                packet = rtp(0, nal, seq, stamp, index == len(nals) - 1)
+                                if phase == 'split':
+                                    conn.sendall(packet[:3]); conn.sendall(packet[3:])
+                                else:
+                                    conn.sendall(packet)
                                 seq += 1
                             stamp += 5760  # 64 ms, matching the AAC packet duration.
                             last = phase
