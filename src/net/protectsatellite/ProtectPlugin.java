@@ -18,6 +18,7 @@ public final class ProtectPlugin implements KioskPlugin {
     private Map<String, Object> values;
     private int configRevision;
     private RemoteSetupAdapter remoteSetup;
+    private volatile PlaybackMetrics metrics;
     private final AtomicInteger generation = new AtomicInteger();
 
     public synchronized void start(PluginHost host, Map<String, Object> values) {
@@ -29,12 +30,14 @@ public final class ProtectPlugin implements KioskPlugin {
         locks.select(settings.lockEntity);
         remoteSetup = new RemoteSetupAdapter(host, this.values, this::saveRemote);
         publishViewer(false);
+        metrics = new PlaybackMetrics(host, System::nanoTime); updateMetrics(settings.metricsEnabled);
         status("Open Protect doorbell to view or set up your connection");
     }
     public synchronized void configure(Map<String, Object> values) {
         Map<String, Object> next = TalkbackAddress.changedSelection(values, settings);
         Settings candidate = new Settings(next); hide();
         synchronized (configLock) { settings = candidate; this.values = next; configRevision++; if (!next.equals(values) && host != null) SettingsSave.apply(host, values, next); }
+        updateMetrics(candidate.metricsEnabled);
         remoteSetup.configured(next);
         locks.select(candidate.lockEntity);
         status("Settings saved");
@@ -58,6 +61,7 @@ public final class ProtectPlugin implements KioskPlugin {
         hide();
         final int token = generation.get(); PluginHost h = host; if (h == null) return;
         final OverlayLifecycle.Request request = overlays.begin(OverlayLifecycle.Kind.CAMERA, token, false);
+        if (metrics != null) metrics.begin(request);
         try { h.showOverlay(request.key, OverlaySpec.fullScreen().closeOnBack(true), new OverlayFactory() {
             public View create(Context context, KsTheme theme) {
                 final CameraView[] owner = new CameraView[1];
@@ -71,7 +75,9 @@ public final class ProtectPlugin implements KioskPlugin {
                     } },
                     () -> { synchronized (ProtectPlugin.this) { if (overlays.owns(request, owner[0])) locks.toggle(); } },
                     (cameras, streams) -> { if (generation.get() == token && view == owner[0]) remoteSetup.discovered(snapshot, cameras, streams); },
-                    ready -> publishReady(request, owner[0], ready));
+                    ready -> publishReady(request, owner[0], ready),
+                    timeout -> playbackFailed(request, owner[0], timeout),
+                    () -> retryScheduled(request, owner[0]));
                 owner[0] = created;
                 attachCamera(request, created); return created;
             }
@@ -80,7 +86,7 @@ public final class ProtectPlugin implements KioskPlugin {
                 if (overlays.owns(request, changed)) ((CameraView) changed).applyTheme(theme);
             } }
         }); publishViewer(true); } catch (RuntimeException | LinkageError e) {
-            if (overlays.current() == request) { overlays.clear(); publishViewer(false); }
+            if (overlays.current() == request) { if (metrics != null) { metrics.failed(request, false); metrics.cancel(request); } overlays.clear(); publishViewer(false); }
             throw e;
         }
     }
@@ -131,11 +137,7 @@ public final class ProtectPlugin implements KioskPlugin {
                 SetupView created = new SetupView(context, theme, snapshot, reason, selected -> {
                     synchronized (configLock) {
                         if (host == null || setupView != owner[0] || generation.get() != token || configRevision != revision) return false;
-                        Settings candidate = new Settings(selected);
-                        SettingsSave.apply(host, values, selected);
-                        values = new java.util.HashMap<>(selected); settings = candidate; configRevision++;
-                        locks.select(candidate.lockEntity);
-                        status("Doorbell settings saved");
+                        commitNativeSelection(selected);
                     }
                     remoteSetup.configured(selected); return true;
                 }, () -> { synchronized (ProtectPlugin.this) { if (overlays.owns(request, owner[0])) closeSetup(token, returnToViewer); } },
@@ -152,6 +154,18 @@ public final class ProtectPlugin implements KioskPlugin {
             if (overlays.current() == request) overlays.clear();
             throw e;
         }
+    }
+    /** Called under configLock only after validating native setup ownership/revision. */
+    private void commitNativeSelection(Map<String, Object> selected) {
+        Settings candidate = new Settings(selected);
+        SettingsSave.apply(host, values, selected);
+        values = new java.util.HashMap<>(selected); settings = candidate; configRevision++;
+        // Reconcile at persistence, not the later savedAction: host hide can
+        // invalidate the view before that callback. This only changes collection
+        // state and queues SDK work; never acquire the plugin monitor here.
+        updateMetrics(candidate.metricsEnabled);
+        locks.select(candidate.lockEntity);
+        status("Doorbell settings saved");
     }
     private synchronized void attachSetup(OverlayLifecycle.Request request, SetupView created) {
         if (host == null || !overlays.created(request, created)) { created.dispose(); return; }
@@ -176,7 +190,20 @@ public final class ProtectPlugin implements KioskPlugin {
         publishBinary("stream_ready", "Doorbell video ready", "connectivity", false);
     }
     private synchronized void publishReady(OverlayLifecycle.Request request, CameraView owner, boolean ready) {
-        if (overlays.owns(request, owner)) publishBinary("stream_ready", "Doorbell video ready", "connectivity", ready);
+        if (overlays.owns(request, owner)) {
+            if (ready && metrics != null) metrics.ready(request);
+            publishBinary("stream_ready", "Doorbell video ready", "connectivity", ready);
+        }
+    }
+    private synchronized void playbackFailed(OverlayLifecycle.Request request, CameraView owner, boolean timeout) {
+        if (metrics != null && overlays.owns(request, owner)) metrics.failed(request, timeout);
+    }
+    private synchronized void retryScheduled(OverlayLifecycle.Request request, CameraView owner) {
+        if (metrics != null && overlays.owns(request, owner)) metrics.retryScheduled(request);
+    }
+    private void updateMetrics(boolean enabled) {
+        PlaybackMetrics current = metrics;
+        if (current != null && host != null) { if (enabled) current.enable(); else current.disable(); }
     }
     private void publishBinary(String key, String title, String deviceClass, boolean state) {
         PluginHost h = host;
@@ -190,6 +217,7 @@ public final class ProtectPlugin implements KioskPlugin {
         if (locks != null) { locks.cancelAction(); locks.closePicker(); }
         SetupView setup = setupView; setupView = null;
         if (setup != null) { setup.cancelWork(); setup.post(setup::dispose); }
+        if (metrics != null) metrics.cancel(old);
         PluginHost h = host; if (h != null && old != null) h.hideOverlay(old.key);
         publishViewer(false);
     }
@@ -216,5 +244,6 @@ public final class ProtectPlugin implements KioskPlugin {
         SetupView setup = setupView; setupView = null;
         if (setup != null) { setup.cancelWork(); setup.post(setup::dispose); }
         CameraView current = view; view = null; if (current != null) { current.stopTransports(); current.post(current::dispose); }
+        if (metrics != null) { metrics.close(); metrics = null; }
     }
 }

@@ -83,6 +83,9 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         flag(audio, "Enable two-way audio", "talkEnabled", initial.talkEnabled);
         slider(audio, "Microphone auto-off (seconds)", "talkLimit", initial.talkLimit, 5, 60, 5);
         audio.addView(text("Other apps may lower their audio while listening or talking. Kiosk Satellite's built-in music is unaffected.", 14));
+        LinearLayout diagnostics = section(content, "Local diagnostics", false);
+        flag(diagnostics, "Enable local playback metrics", "metricsEnabled", initial.metricsEnabled);
+        diagnostics.addView(text("Aggregate startup and retry counters in local Kiosk readings and optionally Home Assistant. Disabled by default. Local history can reveal activity. No external export.", 14));
         LinearLayout door = section(content, "Door lock (optional)", !initial.lockEntity.isEmpty());
         door.addView(text("Green: locked. Red: unlocked. Tap toggles lock/unlock without confirmation. Unknown/unavailable is hidden. Uses this kiosk's HA connection.", 14));
         Spinner lockPicker = new Spinner(context); door.addView(lockPicker); selectors.add(lockPicker);

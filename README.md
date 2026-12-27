@@ -159,6 +159,11 @@ surface, not a guarantee of physical screen presentation). The latter is off
 during startup, decoder replacement, reconnecting and after failure or close.
 Use actual entity IDs assigned by your HA installation.
 
+Optional, default-off **local playback metrics** provide session startup counts,
+retry schedules, successful latency sum and freshness through read-only native
+readings. See [local observability and privacy](docs/observability.md). No
+external export is configured.
+
 ### Stream certificate verification
 
 Leave **RTSPS leaf certificate pin** blank when the streaming server has a

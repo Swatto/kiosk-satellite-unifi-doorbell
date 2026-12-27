@@ -64,13 +64,17 @@ public final class AndroidIntegrationTest extends Instrumentation {
         config.put("certificatePin", args.getString("pin"));
         config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("streamPin"));
         config.put("apiKey", "fixture-only-key"); config.put("cameraId", "fixture");
-        config.put("talkEnabled", true); config.put("startMuted", false); config.put("autoClose", "Off");
+        config.put("metricsEnabled", true); config.put("talkEnabled", true); config.put("startMuted", false); config.put("autoClose", "Off");
         plugin = new ProtectPlugin(); plugin.start(host, config);
         check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Initially closed");
+        await("Initial metrics snapshot", () -> host.metric("metrics_uptime_s") >= 0, 5000);
+        check(host.metric("metrics_schema") == 1 && host.metric("playback_attempts") == 0, "Known zero metrics at session start");
 
         show(); Host.Request first = host.latest;
         check(first != null && host.reading("viewer_open") && !host.reading("stream_ready"), "Pending overlay opens logically");
         show(); check(host.latest == first, "Duplicate show does not replace pending overlay");
+        refreshMetrics();
+        check(host.metric("playback_attempts") == 1 && host.metric("playback_ready") == 0, "One startup attempt without video");
         main(() -> host.attach(activity, first));
         await("Initial RTSPS PLAY", () -> counter(0) >= 1, 20000);
         check(!host.reading("stream_ready") && !talkEnabled(), "No video: Talk remains disabled even with AAC");
@@ -78,6 +82,8 @@ public final class AndroidIntegrationTest extends Instrumentation {
         phase("a");
         await("Synthetic H264 decoded by Android", () -> host.reading("stream_ready") && talkEnabled(), 15000);
         show(); check(host.latest == first, "Duplicate show does not replace a running stream");
+        refreshMetrics();
+        check(host.metric("playback_ready") == 1 && host.metric("playback_ready_ms_sum") > 0 && host.metric("playback_attempts") == 1, "First decoded frame measured exactly once");
         int plays = counter(0);
         phase("params");
         await("Parameter reset invalidates video and Talk", () -> !host.reading("stream_ready") && !talkEnabled(), 7000);
@@ -92,6 +98,8 @@ public final class AndroidIntegrationTest extends Instrumentation {
         phase("b");
         await("Reconnected stream decodes", () -> host.reading("stream_ready") && talkEnabled(), 15000);
         check(counter(2) == 0, "No talkback session started during decode/reconnect");
+        refreshMetrics();
+        check(host.metric("playback_ready") == 1 && host.metric("playback_attempts") == 1 && host.metric("playback_retry_scheduled") >= 1, "Resolution changes and reconnect preserve one logical startup");
 
         // The SDK destroys the native view on the UI thread and delivers a closure on its worker later.
         main(() -> host.detach(activity));
@@ -116,8 +124,24 @@ public final class AndroidIntegrationTest extends Instrumentation {
         check(counter(0) == newPlays, "Hide cancels pending reconnect");
         check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Hide clears both HA sensors");
         check(counter(2) == 0, "No automatic Talk on any transition");
+        refreshMetrics();
+        check(host.metric("playback_attempts") == 2 && host.metric("playback_ready") == 2 && host.metric("playback_failed") == 0, "Two successful logical startups, not transport count");
+        show(); plugin.execute("hide", Collections.emptyMap());
+        refreshMetrics();
+        check(host.metric("playback_attempts") == 3 && host.metric("playback_cancelled") == 1, "Pending startup cancellation counted once");
+        config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("pin"));
+        plugin.configure(config); show();
+        Host.Request rejected = host.latest; main(() -> host.attach(activity, rejected));
+        await("Wrong video pin counted as startup failure", () -> { refreshMetrics(); return host.metric("playback_failed") == 1; }, 15000);
+        check(host.metric("playback_attempts") == 4 && host.metric("playback_ready") == 2 && host.metric("playback_timeout") == 0, "TLS rejection is failure, not readiness or timeout");
+        plugin.execute("hide", Collections.emptyMap()); main(() -> host.detach(activity));
+        check(counter(2) == 0, "Failure never starts microphone");
     }
 
+    private void refreshMetrics() {
+        try { java.lang.reflect.Field field = ProtectPlugin.class.getDeclaredField("metrics"); field.setAccessible(true); ((PlaybackMetrics) field.get(plugin)).sampleNow().get(3, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (Exception e) { throw new AssertionError(e); }
+    }
     private void show() { plugin.execute("show", Collections.emptyMap()); }
     private void phase(String value) throws Exception { check("ok".equals(control(value)), "Fixture phase " + value); }
     private int counter(int index) {
@@ -170,6 +194,9 @@ public final class AndroidIntegrationTest extends Instrumentation {
         private Request attachedRequest;
         private View attached; // main-thread only
         final Map<String, Boolean> readings = new ConcurrentHashMap<>();
+        final Map<String, Double> metrics = new ConcurrentHashMap<>();
+        @Override public void publishSensor(String key, String name, Map<String, Object> metadata, Double value) { metrics.put(key, value); }
+        double metric(String key) { return metrics.getOrDefault(key, -1.0); }
         volatile String status = "";
         @Override public void showOverlay(String key, OverlaySpec spec, OverlayFactory factory) { latest = new Request(key, factory); }
         @Override public void hideOverlay(String key) { Request current = latest; if (current != null && current.key.equals(key)) latest = null; }

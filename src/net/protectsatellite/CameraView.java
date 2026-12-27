@@ -22,7 +22,8 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
     private final Consumer<String> setupAction;
     private final TalkbackAddress.Save addressSave;
     private final java.util.function.BiConsumer<List<DiscoveredCamera>, List<String>> discovery;
-    private final Consumer<Boolean> readyChanged;
+    private final Consumer<Boolean> readyChanged, playbackFailure;
+    private final Runnable retryScheduled;
     private final FrameLayout viewport;
     private final TextureView texture;
     private final TextView status;
@@ -48,10 +49,10 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
     private final IdleTimeout idleTimer;
     private final Runnable idleCheck = this::checkIdle;
 
-    CameraView(Context context, KsTheme theme, Settings settings, Runnable closeAction, Consumer<String> setupAction, TalkbackAddress.Save addressSave, Runnable toggleLock, java.util.function.BiConsumer<List<DiscoveredCamera>, List<String>> discovery, Consumer<Boolean> readyChanged) {
+    CameraView(Context context, KsTheme theme, Settings settings, Runnable closeAction, Consumer<String> setupAction, TalkbackAddress.Save addressSave, Runnable toggleLock, java.util.function.BiConsumer<List<DiscoveredCamera>, List<String>> discovery, Consumer<Boolean> readyChanged, Consumer<Boolean> playbackFailure, Runnable retryScheduled) {
         super(context); this.theme = theme; this.settings = settings; this.closeAction = closeAction; this.setupAction = setupAction; this.addressSave = addressSave; listeningMuted = settings.startMuted;
         idleTimer = new IdleTimeout(settings.autoCloseSeconds, android.os.SystemClock.uptimeMillis());
-        this.discovery = discovery; this.readyChanged = readyChanged;
+        this.discovery = discovery; this.readyChanged = readyChanged; this.playbackFailure = playbackFailure; this.retryScheduled = retryScheduled;
         music = new MusicFocus(context, () -> { audioInterrupted = true; listeningMuted = true; styleListen(); endTalk(); applyMute(); message("Audio interrupted — tap Listen to resume", false); });
         setBackgroundColor(Color.BLACK); setKeepScreenOn(true); setClickable(true);
         viewport = new FrameLayout(context); viewport.setClipChildren(true); addView(viewport, new LayoutParams(-1, -1, Gravity.CENTER));
@@ -225,15 +226,15 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
             public void status(String text, boolean error) { postPlayback(token, () -> showMessage(text, error)); }
             public void discovered(List<DiscoveredCamera> cameras, List<String> streams) { playbackCallbacks.run(token, () -> { if (!disposed && !stopping) discovery.accept(cameras, streams); }); }
             public void size(int width, int height) { postPlayback(token, () -> { videoWidth = width; videoHeight = height; layoutImage(); }); }
-            public void failed() { stopTalkForPlayback(token); postPlayback(token, () -> { terminalFailure = true; markNotReady(); playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); talk.setEnabled(false); }); }
-            public void connectionFailed(String reason) {
+            public void failed(boolean socketTimeout) { stopTalkForPlayback(token); postPlayback(token, () -> { terminalFailure = true; markNotReady(); playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); talk.setEnabled(false); playbackFailure.accept(socketTimeout); }); }
+            public void connectionFailed(String reason, boolean socketTimeout) {
                 stopTalkForPlayback(token);
-                postPlayback(token, () -> { dispose(); setupAction.accept(reason); });
+                postPlayback(token, () -> { dispose(); playbackFailure.accept(socketTimeout); setupAction.accept(reason); });
             }
             public void retrying(String reason, long delayMs) {
                 stopTalkForPlayback(token);
                 postPlayback(token, () -> {
-                    recovering = true; markNotReady(); endTalk();
+                    recovering = true; markNotReady(); endTalk(); retryScheduled.run();
                     showMessage("Reconnecting in " + (delayMs / 1000) + "s — " + reason, true);
                 });
             }
