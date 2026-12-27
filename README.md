@@ -113,6 +113,19 @@ only its validated numeric address is saved internally.
   10 minutes and Off available. Touches and control activation reset the timer.
   Talk suspends it; a fresh interval begins after transmission has stopped.
 - **Listening during Talk:** can be muted to reduce feedback.
+- **Talk microphone source:** **Voice communication** is the unchanged default.
+  If your voice is quiet at the doorbell speaker, try **Microphone (raw)** on
+  Android 11 (API 30) or newer. This uses Android's MIC source, not a gain boost
+  or a guaranteed unprocessed hardware signal. Some custom ROMs provide much
+  lower levels on the call-oriented capture path, as [Kiosk Satellite documents](https://kiosksatellite.com/docs/microphone/).
+  On an Echo Show 8 Gen 1, raw is worth testing if the installed ROM is compatible;
+  the improvement is not yet verified on that hardware. Microphone tuning in
+  the host app is separate from this plugin's Talk capture. Raw may lose some
+  echo cancellation/noise processing, so keep **Mute listening while talking**
+  enabled (its unchanged default) and test for feedback. Raw requests Android's
+  privacy-sensitive capture on supported versions; older Android versions must
+  use Voice communication. An unavailable source or incompatible client PCM
+  format fails explicitly rather than automatically changing source.
 
 The plugin requests Android audio focus so other apps may lower or pause their
 audio. Incoming PCM is audible only if Android grants the focus request, and it
@@ -230,7 +243,10 @@ system trust, and there is no insecure compatibility setting.
 - High-quality streams may exceed the device's decoder capabilities. Software
   fallback may be slow; selecting medium or low quality may be necessary.
 - Simultaneous microphone use by KS voice features or other apps can conflict.
-  Long-running stability, latency and echo performance require device testing.
+  Raw capture requests privacy-sensitive Android input but plugin and host may
+  share an app process; hardware mute, host software mute, concurrent capture,
+  long-running stability, latency and echo must be checked on the actual device.
+  The plugin does not change host gain, routing, audio mode, or recording permission.
 
 ## Build and test
 

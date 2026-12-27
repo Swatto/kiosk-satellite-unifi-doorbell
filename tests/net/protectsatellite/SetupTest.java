@@ -31,11 +31,14 @@ final class SetupTest {
         AtomicReference<Map<String, Object>> preferencesSaved = new AtomicReference<>();
         try (SetupController prefs = new SetupController(retained, selected -> { preferencesSaved.set(new HashMap<>(selected)); return true; }, ignored -> {}, settings -> { throw new AssertionError("Preferences must not access Protect"); })) {
             CoreTest.check(prefs.canSavePreferences(), "Configured camera can edit Display/Audio immediately");
-            Map<String, Object> edits = new HashMap<>(); edits.put("controls", "Left"); edits.put("sizing", "Stretch"); edits.put("startMuted", false); edits.put("lockEntity", "lock.front");
+            Map<String, Object> edits = new HashMap<>(); edits.put("controls", "Left"); edits.put("sizing", "Stretch"); edits.put("startMuted", false); edits.put("lockEntity", "lock.front"); edits.put("talkMicSource", Settings.TALK_RAW);
             prefs.preferences(edits); CoreTest.check(prefs.savePreferences(), "Preference-only save succeeds without discovery or validation");
             Map<String, Object> saved = preferencesSaved.get();
             CoreTest.check(saved.get("controls").equals("Left") && saved.get("lockEntity").equals("lock.front") && saved.get("apiKey").equals(values.get("apiKey"))
-                && saved.get("cameraId").equals("cam1") && saved.get("cameraAddress").equals("10.0.1.20"), "Preference save preserves connection, secrets and learned audio address");
+                && saved.get("cameraId").equals("cam1") && saved.get("cameraAddress").equals("10.0.1.20")
+                && new Settings(saved).talkMicSource.equals(Settings.TALK_RAW), "Preference save preserves connection, secrets, learned audio address and raw source choice");
+            prefs.preferences(Collections.singletonMap("talkMicSource", Settings.TALK_VOICE)); CoreTest.check(prefs.savePreferences() && new Settings(preferencesSaved.get()).talkMicSource.equals(Settings.TALK_VOICE), "Explicit switch back to legacy source persists");
+            CoreTest.rejects(() -> prefs.preferences(Collections.singletonMap("talkMicSource", "invalid")), "Native preference validates microphone source");
             prefs.invalidate(); CoreTest.check(!prefs.canSavePreferences() && !prefs.savePreferences(), "Connection edit disables preference-only bypass until validation");
         }
         try (SetupController blank = new SetupController(Collections.emptyMap(), selected -> true, ignored -> {})) {
@@ -132,7 +135,7 @@ final class SetupTest {
     static void network(Map<String, Object> original, AtomicInteger requests) throws Exception {
         RemoteSetupTest.network(original, requests);
         Map<String, Object> values = new HashMap<>(original); values.put("certificatePin", ""); values.put("certificatePinConsole", "");
-        values.put("vertical", 65); values.put("talkEnabled", true); values.put("talkLimit", 35);
+        values.put("vertical", 65); values.put("talkEnabled", true); values.put("talkLimit", 35); values.put("talkMicSource", Settings.TALK_RAW);
         AtomicReference<Map<String, Object>> saved = new AtomicReference<>();
         int before = requests.get();
         try (SetupController controller = new SetupController(values, selected -> { saved.set(new HashMap<>(selected)); return true; }, ignored -> {})) {
@@ -151,7 +154,7 @@ final class SetupTest {
             CoreTest.check(controller.state().streams.equals(Collections.singletonList("medium")), "Setup queries only existing enabled streams");
             CoreTest.check(controller.select("cam1", "10.0.1.20"), "Selected camera saves after validation");
             Map<String, Object> result = saved.get();
-            CoreTest.check(result.get("apiKey").equals(values.get("apiKey")) && result.get("vertical").equals(65) && result.get("talkEnabled").equals(true) && result.get("talkLimit").equals(35), "Setup preserves secrets, crop, opt-in and timeout");
+            CoreTest.check(result.get("apiKey").equals(values.get("apiKey")) && result.get("vertical").equals(65) && result.get("talkEnabled").equals(true) && result.get("talkLimit").equals(35) && new Settings(result).talkMicSource.equals(Settings.TALK_RAW), "Setup preserves secrets, crop, opt-in, timeout and microphone source");
             CoreTest.check(result.get("certificatePin").equals(offer.fingerprint) && result.get("certificatePinConsole").equals(offer.origin), "Acceptance persisted with exact endpoint scope");
         }
         values.put("certificatePin", "0".repeat(64));
