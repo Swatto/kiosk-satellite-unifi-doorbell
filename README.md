@@ -217,3 +217,12 @@ supplies the runtime host classes.
 
 This is an independent community project, not an official Ubiquiti or Kiosk
 Satellite product. Product names and trademarks belong to their respective owners.
+
+### Android integration and real-device validation
+
+The CI also runs a test-only Android APK with the real overlay, decoder and a
+loopback HTTPS/RTSPS fixture. It exercises delayed first video, in-band H.264
+resolution changes, network interruption, reconnect and close/reopen without a
+real Protect console or microphone permission. See [the validation guide](docs/validation.md)
+for the local ADB runner, test scope, physical-device pilot checklist and results template.
+A green emulator job does not replace a real Kiosk Satellite / UniFi / HA pilot.

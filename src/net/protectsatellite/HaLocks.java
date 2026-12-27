@@ -95,6 +95,8 @@ final class HaLocks {
             });
         } catch (RuntimeException ignored) { callback.result(Collections.emptyList(), "HA lock picker is not supported by this kiosk"); }
     }
+    /** An old native setup view must never unsubscribe the replacement view's picker. */
+    synchronized void closePicker(Picker expected) { if (expected != null && picker == expected) closePicker(); }
     synchronized void closePicker() {
         pickerRevision++; Picker old = picker; picker = null; String key = pickerKey; pickerKey = "";
         if (old != null && host != null) try { host.haUnsubscribe(key); } catch (RuntimeException ignored) {}

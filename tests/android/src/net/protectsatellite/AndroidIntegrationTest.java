@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+package net.protectsatellite;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import java.io.*;
+import java.net.Socket;
+import java.net.InetSocketAddress;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import me.jxl.kiosk.plugins.*;
+
+/** Android integration test, using the real CameraView, MediaCodec and TLS/RTP path.
+ * Host operations are simulated, and the fixture refuses all microphone requests. */
+public final class AndroidIntegrationTest extends Instrumentation {
+    private Bundle args;
+    private int controlPort;
+    private int checks;
+    private TestActivity activity;
+    private final Host host = new Host();
+    private ProtectPlugin plugin;
+
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments); args = arguments; start();
+    }
+
+    @Override public void onStart() {
+        Bundle result = new Bundle();
+        int code = Activity.RESULT_CANCELED;
+        try {
+            controlPort = Integer.parseInt(args.getString("controlPort"));
+            Intent intent = new Intent(getTargetContext(), TestActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity = (TestActivity) startActivitySync(intent);
+            runScenario();
+            result.putString("stream", "\nPASS_ANDROID_INTEGRATION: " + checks + " assertions\n");
+            code = Activity.RESULT_OK;
+        } catch (Throwable failure) {
+            StringWriter trace = new StringWriter(); failure.printStackTrace(new PrintWriter(trace));
+            result.putString("stream", "\nFAIL_ANDROID_INTEGRATION\n" + trace);
+        } finally {
+            try {
+                if (plugin != null) { plugin.execute("hide", Collections.emptyMap()); plugin.stop(); }
+                if (activity != null) main(() -> { host.detach(activity); activity.finish(); });
+            } catch (Throwable cleanup) {
+                result.putString("stream", result.getString("stream") + "\nCleanup failed: " + cleanup);
+                code = Activity.RESULT_CANCELED;
+            }
+            finish(code, result);
+        }
+    }
+
+    private void runScenario() throws Exception {
+        Map<String, Object> config = new HashMap<>();
+        config.put("console", "https://127.0.0.1:" + args.getString("apiPort"));
+        config.put("certificatePin", args.getString("pin"));
+        config.put("apiKey", "fixture-only-key"); config.put("cameraId", "fixture");
+        config.put("talkEnabled", true); config.put("startMuted", false); config.put("autoClose", "Off");
+        plugin = new ProtectPlugin(); plugin.start(host, config);
+        check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Initially closed");
+
+        show(); Host.Request first = host.latest;
+        check(first != null && host.reading("viewer_open") && !host.reading("stream_ready"), "Pending overlay opens logically");
+        show(); check(host.latest == first, "Duplicate show does not replace pending overlay");
+        main(() -> host.attach(activity, first));
+        await("Initial RTSPS PLAY", () -> counter(0) >= 1, 20000);
+        check(!host.reading("stream_ready") && !talkEnabled(), "No video: Talk remains disabled even with AAC");
+
+        phase("a");
+        await("Synthetic H264 decoded by Android", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+        show(); check(host.latest == first, "Duplicate show does not replace a running stream");
+        int plays = counter(0);
+        phase("params");
+        await("Parameter reset invalidates video and Talk", () -> !host.reading("stream_ready") && !talkEnabled(), 7000);
+        check(counter(0) == plays, "Parameter reset stays in the same RTSP session");
+        phase("b");
+        await("New H264 resolution decoded", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+
+        phase("drop");
+        await("Connection loss clears readiness", () -> !host.reading("stream_ready") && !talkEnabled(), 10000);
+        await("Bounded retry starts another session", () -> counter(0) > plays, 15000);
+        check(!host.reading("stream_ready") && host.reading("viewer_open"), "Reconnecting does not close viewer or advertise a frame");
+        phase("b");
+        await("Reconnected stream decodes", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+        check(counter(2) == 0, "No talkback session started during decode/reconnect");
+
+        // The SDK destroys the native view on the UI thread and delivers a closure on its worker later.
+        main(() -> host.detach(activity));
+        show(); Host.Request second = host.latest;
+        check(second != first && !second.key.equals(first.key), "Show after destruction creates a new request");
+        plugin.onEvent("overlay.closed", Collections.singletonMap("key", first.key));
+        check(host.latest == second && host.reading("viewer_open"), "Delayed old close does not cancel new request");
+        phase("hold");
+        int priorPlays = counter(0);
+        await("Previous native overlay transport closed", () -> counter(1) == 0, 10000);
+        main(() -> host.attach(activity, second));
+        await("Second physical overlay connects", () -> counter(0) > priorPlays, 20000);
+        phase("b");
+        await("Second overlay decodes", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+        phase("drop");
+        await("Second drop invalidates playback", () -> !host.reading("stream_ready") && !talkEnabled(), 10000);
+        plugin.execute("hide", Collections.emptyMap());
+        main(() -> host.detach(activity));
+        await("All RTSPS transports closed", () -> counter(1) == 0, 10000);
+        int newPlays = counter(0);
+        SystemClock.sleep(4500); // exceeds first two backoff intervals; no stale player may restart.
+        check(counter(0) == newPlays, "Hide cancels pending reconnect");
+        check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Hide clears both HA sensors");
+        check(counter(2) == 0, "No automatic Talk on any transition");
+    }
+
+    private void show() { plugin.execute("show", Collections.emptyMap()); }
+    private void phase(String value) throws Exception { check("ok".equals(control(value)), "Fixture phase " + value); }
+    private int counter(int index) {
+        try { return Integer.parseInt(control("state").split(",")[index]); }
+        catch (Exception e) { throw new IllegalStateException("Fixture control unavailable", e); }
+    }
+    private String control(String value) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("127.0.0.1", controlPort), 2000);
+            socket.setSoTimeout(2000);
+            socket.getOutputStream().write((value + "\n").getBytes("US-ASCII"));
+            socket.getOutputStream().flush();
+            return new BufferedReader(new InputStreamReader(socket.getInputStream(), "US-ASCII")).readLine();
+        }
+    }
+    private boolean talkEnabled() {
+        AtomicReference<Boolean> enabled = new AtomicReference<>(false);
+        main(() -> {
+            View view = host.attached;
+            View talk = view == null ? null : view.findViewWithTag("Talk");
+            enabled.set(talk instanceof ImageButton && talk.isEnabled());
+        });
+        return enabled.get();
+    }
+    private void main(Runnable action) {
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        runOnMainSync(() -> { try { action.run(); } catch (Throwable t) { error.set(t); } });
+        if (error.get() != null) throw new AssertionError("Main-thread action failed", error.get());
+    }
+    private void check(boolean value, String message) {
+        if (!value) throw new AssertionError(message + "; readings=" + host.readings + "; status=" + host.status);
+        checks++;
+    }
+    private void await(String message, BooleanSupplier predicate, long timeoutMs) {
+        long until = SystemClock.elapsedRealtime() + timeoutMs;
+        while (!predicate.getAsBoolean()) {
+            if (SystemClock.elapsedRealtime() >= until) { check(false, message); return; }
+            SystemClock.sleep(50);
+        }
+        check(true, message);
+    }
+
+    /** Test host reproduces asynchronous create/destroy/close scheduling, not Kiosk Satellite internals. */
+    private static final class Host implements PluginHost {
+        static final class Request {
+            final String key; final OverlayFactory factory;
+            Request(String key, OverlayFactory factory) { this.key = key; this.factory = factory; }
+        }
+        volatile Request latest;
+        private Request attachedRequest;
+        private View attached; // main-thread only
+        final Map<String, Boolean> readings = new ConcurrentHashMap<>();
+        volatile String status = "";
+        @Override public void showOverlay(String key, OverlaySpec spec, OverlayFactory factory) { latest = new Request(key, factory); }
+        @Override public void hideOverlay(String key) { Request current = latest; if (current != null && current.key.equals(key)) latest = null; }
+        @Override public void publishBinarySensor(String key, String name, String deviceClass, Boolean value) { readings.put(key, value); }
+        boolean reading(String key) { return Boolean.TRUE.equals(readings.get(key)); }
+        @Override public void status(String message, boolean error) { status = message; }
+        @Override public void saveSettings(Map<String, Object> values) {}
+        @Override public void updateSettings(Map<String, Object> values) {}
+        @Override public void setSettingChoices(String key, String[] ids, String[] labels) {}
+        @Override public void showWindow(String title, String message, String button) {}
+        @Override public void hideWindow() {}
+        @Override public void log(String message) {}
+        void attach(TestActivity activity, Request request) {
+            if (request != latest) throw new AssertionError("Attempt to attach stale request");
+            detach(activity);
+            Map<String, Integer> colors = new HashMap<>();
+            for (String role : new String[]{"surface", "surfaceContainerHigh", "outlineVariant", "onSurface", "onSurfaceVariant", "primary", "error"})
+                colors.put(role, 0xFFDDDDDD);
+            KsTheme theme = new KsTheme(false, activity.getResources().getDisplayMetrics().density, colors, null);
+            attachedRequest = request; attached = request.factory.create(activity, theme);
+            activity.setContentView(attached);
+        }
+        void detach(TestActivity activity) {
+            if (attached != null) { attachedRequest.factory.onDestroy(attached); attached = null; attachedRequest = null; }
+            activity.setContentView(new FrameLayout(activity));
+        }
+    }
+}

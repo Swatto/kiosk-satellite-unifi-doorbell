@@ -11,14 +11,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** RTSPS/TCP receiver. Android MediaCodec decodes H264/H265 and AAC; no external service. */
 final class StreamPlayer implements AutoCloseable {
-    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason) { failed(); } default void retrying(String reason, long delayMs) {} default void ready() {} }
+    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason) { failed(); } default void retrying(String reason, long delayMs) {} default void ready(long generation) {} }
     private final Settings settings;
     private final Surface surface;
     private final Listener listener;
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile NetworkCleanup.Task socketCleanup;
     private volatile ProtectApi api;
-    private volatile boolean muted;
+    private final AudioGate<PcmOutput> audioGate = new AudioGate<>();
     private InputStream in; private OutputStream out; private int cseq;
     private String session = "";
     private final Map<Integer, Decoder> decoders = new HashMap<>();
@@ -26,28 +26,28 @@ final class StreamPlayer implements AutoCloseable {
     private Protocol.H265 h265;
     private volatile Thread worker;
     private long lastVideoFrame, firstVideoFrame;
-    private volatile boolean videoReady;
+    private final PlaybackReadiness readiness = new PlaybackReadiness();
     private boolean connecting;
     StreamPlayer(Settings settings, Surface surface, Listener listener) {
-        this.settings = settings; this.surface = surface; this.listener = listener; muted = settings.startMuted;
+        this.settings = settings; this.surface = surface; this.listener = listener;
     }
     void start() {
         Thread t = new Thread(this::run, "protect-stream"); t.setDaemon(true); worker = t; t.start();
     }
-    void setMuted(boolean value) { muted = value; }
-    boolean isReady() { return videoReady && !closed.get(); }
+    void setAudible(boolean value) { synchronized (audioGate) { audioGate.allow(value && !closed.get()); } }
+    boolean isReady(long generation) { return !closed.get() && readiness.matches(generation); }
     private void run() {
         RetryPolicy retries = new RetryPolicy();
         try {
             while (!closed.get()) {
-                connecting = true; videoReady = false; firstVideoFrame = 0;
+                connecting = true; readiness.invalidate(); firstVideoFrame = 0;
                 h264 = new Protocol.H264(); h265 = new Protocol.H265();
                 session = ""; cseq = 0;
                 long retryDelay = -1;
                 try { playAttempt(); }
                 catch (Exception e) {
                     if (closed.get()) return;
-                    videoReady = false;
+                    readiness.invalidate();
                     String reason = Failures.describe(e, "Stream failed; verify network, TLS and selected codec");
                     long healthyMillis = firstVideoFrame == 0 ? 0 : (lastVideoFrame - firstVideoFrame) / 1000000L;
                     retryDelay = retries.nextDelay(e, healthyMillis);
@@ -63,7 +63,7 @@ final class StreamPlayer implements AutoCloseable {
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
             }
         } finally {
-            closed.set(true); worker = null;
+            closed.set(true); setAudible(false); worker = null;
             try { surface.release(); } catch (RuntimeException ignored) {}
         }
     }
@@ -122,14 +122,14 @@ final class StreamPlayer implements AutoCloseable {
         while (!closed.get()) {
             Protocol.Message message = Protocol.read(in);
             if (message.channel >= 0) packet(message);
-            else if (message.status < 200 || message.status >= 300) throw new IOException("RTSP keepalive rejected");
+            else if (message.status < 200 || message.status >= 300) throw new Protocol.RtspStatusException(message.status);
             long now = System.nanoTime();
             if (now - keepalive > 15_000_000_000L) { send("GET_PARAMETER", base, ""); keepalive = now; }
             if (now - lastVideoFrame > 10_000_000_000L) {
                 boolean fallback = false;
                 for (Decoder decoder : decoders.values()) if (decoder.video && decoder.videoDecoder != null) fallback = decoder.videoDecoder.fallbackAfterStall();
                 if (!fallback) throw new IOException("Video decoder stalled or stream parameters/keyframe missing; try medium or low quality");
-                lastVideoFrame = now; videoReady = false; firstVideoFrame = 0; listener.decoderFallback();
+                // VideoDecoder invalidates readiness before starting a replacement.
             }
         }
     }
@@ -141,9 +141,14 @@ final class StreamPlayer implements AutoCloseable {
     }
     private void onVideoFrame() {
         long now = System.nanoTime(); lastVideoFrame = now;
-        if (!videoReady && !closed.get()) {
-            videoReady = true; firstVideoFrame = now; listener.ready();
+        if (!closed.get()) {
+            long generation = readiness.frame();
+            if (generation != PlaybackReadiness.UNREADY) { firstVideoFrame = now; listener.ready(generation); }
         }
+    }
+    private void onDecoderTransition() {
+        readiness.invalidate(); firstVideoFrame = 0; lastVideoFrame = System.nanoTime();
+        listener.decoderFallback();
     }
     private void send(String method, URI uri, String extra) throws IOException {
         if (closed.get()) throw new IOException("Stream closed");
@@ -159,7 +164,7 @@ final class StreamPlayer implements AutoCloseable {
             Protocol.Message m = Protocol.read(in);
             if (m.channel >= 0) continue;
             if (!String.valueOf(cseq).equals(m.headers.get("cseq"))) throw new IOException("RTSP response sequence mismatch");
-            if (m.status < 200 || m.status >= 300) throw new IOException("RTSP request rejected (status " + m.status + ")"); return m;
+            if (m.status < 200 || m.status >= 300) throw new Protocol.RtspStatusException(m.status); return m;
         } throw new IOException("RTSP response not received");
     }
     private void packet(Protocol.Message message) throws Exception {
@@ -185,14 +190,38 @@ final class StreamPlayer implements AutoCloseable {
         }
     }
     public void close() {
-        closed.set(true);
+        closed.set(true); readiness.invalidate(); setAudible(false);
         ProtectApi a = api; if (a != null) a.close();
         NetworkCleanup.Task task = socketCleanup; if (task != null) task.close();
         Thread t = worker; if (t != null && t != Thread.currentThread()) t.interrupt();
     }
+    /** The gate serializes these operations with nonblocking writes and focus changes. */
+    private static final class PcmOutput implements AudioGate.Output, AutoCloseable {
+        private AudioTrack track;
+        private boolean playing;
+        PcmOutput(AudioTrack track) { this.track = track; }
+        public void setAudible(boolean value) {
+            if (track == null) return;
+            try {
+                if (track.setVolume(value ? 1f : 0f) != AudioTrack.SUCCESS)
+                    throw new IllegalStateException("Audio volume unavailable");
+                if (value && !playing) { track.play(); playing = true; }
+                else if (!value && playing) { track.pause(); track.flush(); playing = false; }
+            } catch (RuntimeException e) { close(); } // Fail silent if the output is no longer usable.
+        }
+        void write(ByteBuffer pcm, int size) {
+            if (track != null && playing) track.write(pcm, size, AudioTrack.WRITE_NON_BLOCKING);
+        }
+        public void close() {
+            AudioTrack old = track; track = null; playing = false;
+            if (old == null) return;
+            try { old.pause(); old.flush(); } catch (RuntimeException ignored) {}
+            try { old.release(); } catch (RuntimeException ignored) {}
+        }
+    }
     private final class Decoder implements AutoCloseable {
         final Sdp.Track track; final boolean video;
-        MediaCodec codec; AudioTrack audio; VideoDecoder videoDecoder;
+        MediaCodec codec; PcmOutput audio; VideoDecoder videoDecoder;
         long epoch = -1; boolean started;
         Decoder(Sdp.Track track, boolean video) throws Exception {
             this.track = track; this.video = video;
@@ -203,9 +232,7 @@ final class StreamPlayer implements AutoCloseable {
                         public void status(String message, boolean error) { listener.status(message, error); }
                         public void size(int width, int height) { listener.size(width, height); }
                         public void failed() { listener.failed(); }
-                        public void decoderFallback() {
-                            videoReady = false; firstVideoFrame = 0; listener.decoderFallback();
-                        }
+                        public void decoderFallback() { onDecoderTransition(); }
                     }, closed, StreamPlayer.this::onVideoFrame);
                     return;
                 } else {
@@ -247,7 +274,7 @@ final class StreamPlayer implements AutoCloseable {
                         if (format.containsKey("crop-bottom")) height = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1;
                         listener.size(width, height);
                     } else {
-                        if (audio != null) { audio.release(); audio = null; }
+                        releaseAudio();
                         int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE), count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                         if (count != 1 && count != 2) throw new IOException("Unsupported decoded audio channel count");
                         if (format.containsKey(MediaFormat.KEY_PCM_ENCODING) && format.getInteger(MediaFormat.KEY_PCM_ENCODING) != AudioFormat.ENCODING_PCM_16BIT)
@@ -255,21 +282,28 @@ final class StreamPlayer implements AutoCloseable {
                         int mask = count == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                         int minimum = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
                         if (minimum <= 0) throw new IOException("Audio output configuration unavailable");
-                        audio = new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        audio = new PcmOutput(new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                             .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                            .setBufferSizeInBytes(Math.max(minimum, rate * count / 5)).setTransferMode(AudioTrack.MODE_STREAM).build(); audio.play();
+                            .setBufferSizeInBytes(Math.max(minimum, rate * count / 5)).setTransferMode(AudioTrack.MODE_STREAM).build());
+                        audioGate.attach(audio);
                     }
                 } else if (index >= 0) {
                     try {
                         if (video) lastVideoFrame = System.nanoTime();
                         else if (audio != null && info.size > 0) {
-                            audio.setVolume(muted ? 0 : 1);
-                            ByteBuffer pcm = codec.getOutputBuffer(index);
-                            if (pcm != null) { pcm.position(info.offset); pcm.limit(info.offset + info.size); audio.write(pcm, info.size, AudioTrack.WRITE_NON_BLOCKING); }
+                            ByteBuffer pcm = codec.getOutputBuffer(index); PcmOutput target = audio;
+                            if (pcm != null) {
+                                pcm.position(info.offset); pcm.limit(info.offset + info.size);
+                                audioGate.write(target, () -> { if (!closed.get()) target.write(pcm, info.size); });
+                            }
                         }
                     } finally { codec.releaseOutputBuffer(index, video && !closed.get()); }
                 }
             }
+        }
+        private void releaseAudio() {
+            PcmOutput previous = audio; audio = null;
+            if (previous != null) { audioGate.detach(previous); previous.close(); }
         }
         public void close() {
             if (videoDecoder != null) { videoDecoder.close(); videoDecoder = null; }
@@ -277,10 +311,7 @@ final class StreamPlayer implements AutoCloseable {
                 try { if (started) codec.stop(); } catch (RuntimeException ignored) {}
                 try { codec.release(); } catch (RuntimeException ignored) {} codec = null;
             }
-            if (audio != null) {
-                try { audio.pause(); audio.flush(); } catch (RuntimeException ignored) {}
-                try { audio.release(); } catch (RuntimeException ignored) {} audio = null;
-            }
+            releaseAudio();
         }
     }
 }

@@ -115,6 +115,7 @@ public final class CoreTest {
         check(DisplayText.limit("short", 10).equals("short") && DisplayText.limit("123456789", 5).equals("1234…"), "Display text is bounded without changing short messages");
         streamValidationTests();
         ShutdownAudioTest.run();
+        MediaReliabilityTest.run();
         TalkToggleTest.run();
         CallbackScopeTest.run();
         VideoParametersTest.run();

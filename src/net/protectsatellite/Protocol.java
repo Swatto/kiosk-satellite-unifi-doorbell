@@ -12,6 +12,10 @@ final class Protocol {
         final Map<String, String> headers = new HashMap<>();
         byte[] body;
     }
+    static final class RtspStatusException extends IOException {
+        final int code;
+        RtspStatusException(int code) { super("RTSP request rejected (status " + code + ")"); this.code = code; }
+    }
     static Message read(InputStream in) throws IOException {
         int first = in.read(); if (first < 0) throw new EOFException("Stream disconnected");
         Message m = new Message();
@@ -80,7 +84,9 @@ final class Protocol {
             boolean gap = previous >= 0 && p.sequence != ((previous + 1) & 65535);
             previous = p.sequence;
             if (newTimestamp) { frame.reset(); fragment = false; damaged = false; timestamp = p.timestamp; }
-            if (gap && !newTimestamp) damage();
+            // A missing packet may be the first slice of the new timestamp.
+            // Drop this access unit too; recover at a contiguous timestamp boundary.
+            if (gap) damage();
             if (damaged) return null;
             if (p.length == 0) { damage(); return null; }
             byte[] b = p.data; int off = p.offset, end = off + p.length, type = b[off] & 31;
@@ -103,7 +109,8 @@ final class Protocol {
                 if (p.length < 3) throw new IOException("Invalid H264 fragment");
                 int header = b[off + 1] & 255, originalType = header & 31;
                 boolean begins = (header & 128) != 0, ends = (header & 64) != 0;
-                if (originalType == 0 || originalType > 23 || begins && ends || (header & 32) != 0)
+                // RFC 6184: the reserved bit is transmitted as zero, but receivers ignore it.
+                if (originalType == 0 || originalType > 23 || begins && ends)
                     throw new IOException("Invalid H264 fragment header");
                 int reconstructed = (b[off] & 0xe0) | originalType;
                 if (begins) {
@@ -137,7 +144,9 @@ final class Protocol {
             boolean gap = previous >= 0 && p.sequence != ((previous + 1) & 65535);
             previous = p.sequence;
             if (newTimestamp) { frame.reset(); fragment = false; damaged = false; timestamp = p.timestamp; }
-            if (gap && !newTimestamp) damage();
+            // A missing packet may be the first slice of the new timestamp.
+            // Drop this access unit too; recover at a contiguous timestamp boundary.
+            if (gap) damage();
             if (damaged) return null;
             if (p.length < 2) throw new IOException("Truncated H265 NAL header");
             byte[] b = p.data; int off = p.offset, end = off + p.length;

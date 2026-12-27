@@ -95,7 +95,7 @@ assert plugin_source.count('public void onThemeChanged(') == 2, 'Both overlays h
 assert all(s not in plugin_source for s in ('DiagnosticRun', 'diagnose(', 'showWindow(', 'publishStatusTile(', 'host.log(')), 'No legacy debug commands or connection-test UI'
 assert 'CallbackScope' in viewer_source and 'postPlayback(token,' in viewer_source
 assert 'playbackCallbacks.current(token)' in viewer_source and 'playbackCallbacks.next();' in viewer_source
-assert 'view == owner[0]' in plugin_source and 'setupView == owner[0]' in plugin_source, 'Old overlay callbacks cannot affect a replacement'
+assert 'overlays.owns(request, owner[0])' in plugin_source, 'Old overlay callbacks cannot affect a replacement'
 runtime_sources = '\n'.join(p.read_text() for p in (ROOT / 'src').rglob('*.java'))
 assert 'DiagnosticText' not in runtime_sources and 'InetAddress destination(Settings' not in runtime_sources
 assert not any(s in runtime_sources for s in ('System.out.', 'System.err.', 'printStackTrace(', 'android.util.Log.'))
@@ -128,7 +128,7 @@ sdk_root = Path(os.environ.get('ANDROID_HOME', os.environ.get('ANDROID_SDK_ROOT'
 platform = sdk_root / 'platforms/android-35/android.jar'
 assert platform.exists(), 'Tests require Android platform 35 for compile-time SDK types'
 # Android types only satisfy linkage: no Android view/media APIs execute in these JVM tests.
-sources = [str(p) for folder in ('sdk/src', 'src', 'tests') for p in sorted((ROOT / folder).rglob('*.java'))]
+sources = [str(p) for folder in ('sdk/src', 'src', 'tests/net') for p in sorted((ROOT / folder).rglob('*.java'))]
 run(tool('javac'), '--release', '17', '-cp', os.pathsep.join((str(jar), str(platform))), '-d', str(classes), *sources)
 run(tool('java'), '-cp', os.pathsep.join((str(classes), str(jar), str(platform))), 'net.protectsatellite.CoreTest', str(store), str(video_store))
 print('PASS: manifest defaults, numeric ranges/steps and secret defaults')

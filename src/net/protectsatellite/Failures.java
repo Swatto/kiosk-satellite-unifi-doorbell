@@ -5,7 +5,7 @@ final class Failures {
     private Failures() {}
     // Network/decoder exceptions may embed secret stream URLs. Never display raw messages.
     static String describe(Exception e, String fallback) {
-        if (e instanceof ProtectApi.HttpStatusException) return e.getMessage();
+        if (e instanceof ProtectApi.HttpStatusException || e instanceof Protocol.RtspStatusException) return e.getMessage();
         if (e instanceof javax.net.ssl.SSLException) return "TLS verification failed. Check the console certificate or independently verified fingerprint";
         if (e instanceof java.net.SocketTimeoutException) return "Connection timed out; stopped audio and video";
         if (e instanceof java.net.UnknownHostException) return "Configured hostname could not be resolved";
