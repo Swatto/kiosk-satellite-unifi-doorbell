@@ -66,18 +66,44 @@ final class VideoParameters {
         int width = mbs * 16, height = maps * 16 * (2 - frameOnly);
         return new VideoParameters(false, false, width, height, width - cropW * (left + right), height - cropH * (top + bottom), profile, level, bits, chroma);
     }
-    static List<byte[]> annexB(byte[] data) throws IOException {
+    static final int PARAMETERS_CHANGED = 1, KEY_FRAME = 2;
+
+    /** Inspect in place; only bounded, changed parameter sets are copied and retained. */
+    static int inspectNal(byte[] data, int start, int end, boolean hevc, Map<Integer, byte[]> sets) throws IOException {
+        int length = end - start;
+        if (length == 0) throw new IOException("Empty video parameter set");
+        int type = hevc ? (data[start] & 0x7e) >> 1 : data[start] & 31;
+        if (!(hevc ? type >= 32 && type <= 34 : type == 7 || type == 8))
+            return (hevc ? type >= 16 && type <= 23 : type == 5) ? KEY_FRAME : 0;
+        if (length > 16384) throw new IOException("Video parameter set exceeds safety limit");
+        byte[] previous = sets.get(type);
+        if (previous != null && previous.length == length) {
+            int i = 0;
+            while (i < length && previous[i] == data[start + i]) i++;
+            if (i == length) return 0;
+        }
+        sets.put(type, Arrays.copyOfRange(data, start, end));
+        return PARAMETERS_CHANGED;
+    }
+
+    /** Scan Annex B offsets without allocating payload arrays or retaining the frame. */
+    static int inspectAnnexB(byte[] data, boolean hevc, Map<Integer, byte[]> sets) throws IOException {
         if (data.length > Protocol.MAX_FRAME) throw new IOException("Video frame exceeds safety limit");
-        List<byte[]> units = new ArrayList<>(); int start = -1;
+        int start = -1, count = 0, flags = 0;
         for (int i = 0; i + 2 < data.length; i++) {
             int size = data[i] == 0 && data[i + 1] == 0 ? (data[i + 2] == 1 ? 3 : (i + 3 < data.length && data[i + 2] == 0 && data[i + 3] == 1 ? 4 : 0)) : 0;
             if (size == 0) continue;
-            if (start >= 0 && i > start) units.add(Arrays.copyOfRange(data, start, i));
+            if (start >= 0 && i > start) {
+                if (++count > 256) throw new IOException("Too many video NAL units");
+                flags |= inspectNal(data, start, i, hevc, sets);
+            }
             start = i + size; i += size - 1;
-            if (units.size() > 256) throw new IOException("Too many video NAL units");
         }
-        if (start >= 0 && start < data.length) units.add(Arrays.copyOfRange(data, start, data.length));
-        return units;
+        if (start >= 0 && start < data.length) {
+            if (++count > 256) throw new IOException("Too many video NAL units");
+            flags |= inspectNal(data, start, data.length, hevc, sets);
+        }
+        return flags;
     }
     private static final class Bits {
         private final byte[] data; private int at;

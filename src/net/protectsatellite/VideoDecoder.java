@@ -15,6 +15,7 @@ final class VideoDecoder implements AutoCloseable {
     private final StreamPlayer.Listener listener; private final AtomicBoolean closed; private final Runnable rendered;
     private final boolean hevc;
     private final Map<Integer, byte[]> sets = new HashMap<>();
+    private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private MediaCodec codec; private MediaFormat format; private VideoParameters parameters;
     private List<DecoderOrder.Candidate> candidates = Collections.emptyList();
     private int nextCandidate; private long epoch = -1; private boolean started, waitForKey = true;
@@ -28,19 +29,11 @@ final class VideoDecoder implements AutoCloseable {
                 byte[] nal;
                 try { nal = android.util.Base64.decode(item, android.util.Base64.DEFAULT); }
                 catch (IllegalArgumentException e) { throw new IOException("Invalid video SDP parameter encoding"); }
-                remember(nal);
+                VideoParameters.inspectNal(nal, 0, nal.length, hevc, sets);
             }
         }
         // Decoder creation waits for input: SDP may omit sets, in which case
         // the first in-band VPS/SPS/PPS supplies the real dimensions/profile.
-    }
-    private int type(byte[] nal) { return hevc ? (nal[0] & 0x7e) >> 1 : nal[0] & 31; }
-    private boolean remember(byte[] nal) throws IOException {
-        if (nal.length == 0) throw new IOException("Empty video parameter set");
-        int type = type(nal);
-        if (!(hevc ? type >= 32 && type <= 34 : type == 7 || type == 8)) return false;
-        if (nal.length > 16384) throw new IOException("Video parameter set exceeds safety limit");
-        byte[] previous = sets.put(type, nal); return !Arrays.equals(previous, nal);
     }
     private boolean complete() { return hevc ? sets.containsKey(32) && sets.containsKey(33) && sets.containsKey(34) : sets.containsKey(7) && sets.containsKey(8); }
     private void detect() throws Exception {
@@ -84,11 +77,8 @@ final class VideoDecoder implements AutoCloseable {
     }
     void input(byte[] data, long timestamp) throws Exception {
         if (closed.get()) return;
-        boolean changed = false, key = false;
-        for (byte[] nal : VideoParameters.annexB(data)) {
-            changed |= remember(nal); int t = type(nal);
-            key |= hevc ? t >= 16 && t <= 23 : t == 5;
-        }
+        int flags = VideoParameters.inspectAnnexB(data, hevc, sets);
+        boolean changed = (flags & VideoParameters.PARAMETERS_CHANGED) != 0, key = (flags & VideoParameters.KEY_FRAME) != 0;
         if (changed && parameters != null) {
             listener.decoderFallback(); // Invalidate before tearing down the active decoder.
             releaseCodec(); parameters = null;
@@ -118,7 +108,6 @@ final class VideoDecoder implements AutoCloseable {
         listener.decoderFallback(); startNext(); return codec != null;
     }
     private void drain() throws Exception {
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         for (;;) {
             int index = codec.dequeueOutputBuffer(info, 0);
             if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return;

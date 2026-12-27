@@ -22,8 +22,10 @@ final class VideoParametersTest {
         CoreTest.rejects(() -> VideoParameters.sps(new byte[] {0x67, 0, 0, 3, 4}, false), "invalid emulation prevention");
         byte[] nal = hevc(1600, 1200, 1, 8, 120), joined = new byte[nal.length + 4 + 5]; joined[3] = 1;
         System.arraycopy(nal, 0, joined, 4, nal.length); joined[joined.length - 2] = 1; joined[joined.length - 1] = 0x26;
-        List<byte[]> split = VideoParameters.annexB(joined);
-        CoreTest.check(split.size() == 2 && Arrays.equals(split.get(0), nal), "Annex B extraction supports in-band SPS and mixed start codes");
+        Map<Integer, byte[]> sets = new HashMap<>();
+        CoreTest.check(VideoParameters.inspectAnnexB(joined, true, sets) == (VideoParameters.PARAMETERS_CHANGED | VideoParameters.KEY_FRAME)
+            && Arrays.equals(sets.get(33), nal), "Annex B scan supports in-band SPS and mixed start codes");
+        annexScan();
         List<DecoderOrder.Candidate> ordered = DecoderOrder.choose(Arrays.asList(
             new DecoderOrder.Candidate("software", true, true), new DecoderOrder.Candidate("bad-hardware", false, false),
             new DecoderOrder.Candidate("hardware", false, true), new DecoderOrder.Candidate("software2", true, true)));
@@ -35,6 +37,62 @@ final class VideoParametersTest {
         for (int i = 0; i < 100; i++) { byte[] malformed = new byte[random.nextInt(80) + 1]; random.nextBytes(malformed); malformed[0] = 0x42;
             try { VideoParameters.sps(malformed, true); } catch (IOException expected) {} }
         CoreTest.check(true, "Bounded malformed SPS corpus");
+    }
+    private static byte[] frame(byte[]... units) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (int i = 0; i < units.length; i++) {
+            byte[] prefix = i % 2 == 0 ? new byte[] {0, 0, 0, 1} : new byte[] {0, 0, 1};
+            out.write(prefix, 0, prefix.length);
+            out.write(units[i], 0, units[i].length);
+        }
+        return out.toByteArray();
+    }
+    private static void annexScan() throws Exception {
+        for (boolean hevc : new boolean[] {false, true}) {
+            Map<Integer, byte[]> sets = new HashMap<>();
+            byte[] sps = hevc ? hevc(1600, 1200, 1, 8, 120) : avc(1600, 1200);
+            byte[] pps = new byte[] {(byte)(hevc ? 68 : 104), 1, 42};
+            byte[] vps = hevc ? new byte[] {64, 1, 42} : new byte[0];
+            byte[] key = {(byte)(hevc ? 38 : 101), 1, 42};
+            int spsType = hevc ? 33 : 7, ppsType = hevc ? 34 : 8;
+            byte[] access = frame(vps, sps, pps, key, new byte[0]);
+            int both = VideoParameters.PARAMETERS_CHANGED | VideoParameters.KEY_FRAME;
+            CoreTest.check(VideoParameters.inspectAnnexB(access, hevc, sets) == both, "Collect changed sets and keyframe even with empty units");
+            byte[] saved = sets.get(spsType), savedPps = sets.get(ppsType);
+            CoreTest.check(Arrays.equals(saved, sps) && Arrays.equals(savedPps, pps)
+                && (!hevc || Arrays.equals(sets.get(32), vps)), "Copy only the complete parameter sets");
+            CoreTest.check(VideoParameters.inspectAnnexB(access, hevc, sets) == VideoParameters.KEY_FRAME
+                && sets.get(spsType) == saved && sets.get(ppsType) == savedPps, "Identical parameter sets preserve owned arrays");
+            Arrays.fill(access, (byte)99);
+            CoreTest.check(Arrays.equals(saved, sps), "Retained parameter set does not alias access-unit buffer");
+            byte[] changed = sps.clone(); changed[changed.length - 1] ^= 1;
+            CoreTest.check(VideoParameters.inspectAnnexB(frame(changed), hevc, sets) == VideoParameters.PARAMETERS_CHANGED
+                && sets.get(spsType) != saved && Arrays.equals(sets.get(spsType), changed), "Changed parameter set replaces owned array");
+            for (int type = 0; type < (hevc ? 64 : 32); type++) {
+                if (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8) continue;
+                int flags = VideoParameters.inspectAnnexB(frame(new byte[] {(byte)(hevc ? type << 1 : type)}), hevc, sets);
+                CoreTest.check(flags == ((hevc ? type >= 16 && type <= 23 : type == 5) ? VideoParameters.KEY_FRAME : 0),
+                    "Exact NAL keyframe classification " + hevc + "/" + type);
+            }
+            byte[] big = new byte[Protocol.MAX_FRAME]; Arrays.fill(big, (byte)0x55);
+            big[0] = big[1] = big[2] = 0; big[3] = 1; big[4] = key[0];
+            int setCount = sets.size();
+            CoreTest.check(VideoParameters.inspectAnnexB(big, hevc, sets) == VideoParameters.KEY_FRAME
+                && sets.size() == setCount, "Maximum-size keyframe is inspected without retaining payload");
+            CoreTest.rejects(() -> VideoParameters.inspectAnnexB(new byte[Protocol.MAX_FRAME + 1], hevc, sets), "Oversized access unit");
+            byte[] bounded = new byte[16384]; Arrays.fill(bounded, (byte)0x55); bounded[0] = sps[0];
+            CoreTest.check(VideoParameters.inspectAnnexB(frame(bounded), hevc, sets) == VideoParameters.PARAMETERS_CHANGED
+                && sets.get(spsType).length == 16384, "Exact parameter-set size limit accepted");
+            CoreTest.rejects(() -> VideoParameters.inspectAnnexB(frame(Arrays.copyOf(bounded, 16385)), hevc, sets), "Oversized parameter set");
+            CoreTest.rejects(() -> VideoParameters.inspectNal(new byte[0], 0, 0, hevc, sets), "Empty SDP parameter rejected");
+            byte[][] many = new byte[257][];
+            Arrays.fill(many, key);
+            CoreTest.check(VideoParameters.inspectAnnexB(frame(Arrays.copyOf(many, 256)), hevc, sets) == VideoParameters.KEY_FRAME,
+                "256 NAL units accepted");
+            CoreTest.rejects(() -> VideoParameters.inspectAnnexB(frame(many), hevc, sets), "257th NAL rejected even as last unit");
+            CoreTest.check(VideoParameters.inspectAnnexB(new byte[] {2, 0, 0, 1, 0, 0, 0, 1}, hevc, sets) == 0
+                && VideoParameters.inspectAnnexB(new byte[] {2, 3, 4}, hevc, sets) == 0, "Leading junk, empty units and missing start code retain old behavior");
+        }
     }
     static byte[] avc(int width, int height) {
         Writer b = new Writer(); b.n(66, 8); b.n(0, 8); b.n(40, 8); b.ue(0); b.ue(0); b.ue(0); b.ue(0); b.ue(1); b.n(0, 1);
