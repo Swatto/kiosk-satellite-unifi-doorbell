@@ -46,9 +46,12 @@ jobs:
       - name: Enable emulator hardware acceleration
         run: |
           test -e /dev/kvm
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          test -w /dev/kvm
+          # The hosted runner is disposable. Grant the invoking runner user
+          # access synchronously; udev trigger alone can race the permission check.
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Run real Android integration tests (synthetic Protect fixture)
         run: bash tools/ci_android.sh
       - name: Upload diagnostics on failure
