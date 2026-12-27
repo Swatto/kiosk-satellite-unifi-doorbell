@@ -128,7 +128,15 @@ native setup and choose **Save and open doorbell**.
 - **Setup:** edit settings. Close or Back returns to the viewer when setup was
   opened from it; Talk does not restart. Unsaved native edits are discarded.
 - **Listen/Mute:** turn incoming doorbell audio on or off. Listening starts
-  muted by default.
+  muted by default. While muted (or without audio focus), audio packets are
+  still validated, but the AAC decoder and AudioTrack are not started. Muting
+  immediately silences and detaches the old output; the worker retires the old
+  codec at the next valid audio access unit or connection cleanup. Listening
+  after mute starts a fresh decoder, not queued PCM from a previous grant.
+  Audio packets acquired under a previous grant are fully validated but never
+  fed to the new decoder, including later access units in the same packet.
+  RTSP transport stays connected; TCP buffering still affects network packet age.
+  An audio codec/output failure leaves video running; mute and tap Listen to retry.
 - **Microphone:** enable two-way audio in settings first and grant Kiosk
   Satellite Android microphone permission. Tap once to start Talk and again to
   stop. Green means off; red means starting, live or stopping.

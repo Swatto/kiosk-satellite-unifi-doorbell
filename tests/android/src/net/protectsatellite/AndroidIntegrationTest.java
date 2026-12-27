@@ -117,7 +117,7 @@ public final class AndroidIntegrationTest extends Instrumentation {
         config.put("certificatePin", args.getString("pin"));
         config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("streamPin"));
         config.put("apiKey", "fixture-only-key"); config.put("cameraId", "fixture");
-        config.put("metricsEnabled", true); config.put("talkEnabled", true); config.put("talkMicSource", Settings.TALK_RAW); config.put("startMuted", false); config.put("autoClose", "Off");
+        config.put("metricsEnabled", true); config.put("talkEnabled", true); config.put("talkMicSource", Settings.TALK_RAW); config.put("startMuted", true); config.put("autoClose", "Off");
         plugin = new ProtectPlugin(); plugin.start(host, config);
         check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Initially closed");
         await("Initial metrics snapshot", () -> host.metric("metrics_uptime_s") >= 0, 5000);
@@ -131,6 +131,10 @@ public final class AndroidIntegrationTest extends Instrumentation {
         main(() -> host.attach(activity, first));
         await("Initial RTSPS PLAY", () -> counter(0) >= 1, 20000);
         check(!host.reading("stream_ready") && !talkEnabled(), "No video: Talk remains disabled even with AAC");
+        StreamPlayer firstPlayer = player(); AudioGate<?> firstGate = audioGate(firstPlayer);
+        SystemClock.sleep(350); // Fixture sends AAC even while video is held.
+        check(firstGate.grant() == 0 && audioOutput(firstGate) == null && audioSession(firstPlayer, firstGate) == null,
+            "Default-muted live AAC has no codec session or AudioTrack");
 
         phase("a");
         await("Synthetic H264 decoded by Android", () -> host.reading("stream_ready") && talkEnabled(), 15000);
@@ -138,6 +142,19 @@ public final class AndroidIntegrationTest extends Instrumentation {
         refreshMetrics();
         check(host.metric("playback_ready") == 1 && host.metric("playback_ready_ms_sum") > 0 && host.metric("playback_attempts") == 1, "First decoded frame measured exactly once");
         int plays = counter(0);
+        main(this::tapListen);
+        await("Explicit Listen starts a fresh AAC decoder and accepts synthetic PCM", () -> playingAudio(firstGate), 10000);
+        long oldGrant = firstGate.grant(); Object oldOutput = audioOutput(firstGate), oldSession = audioSession(firstPlayer, firstGate);
+        check(oldGrant != 0 && oldSession != null && oldOutput != null, "Granted audio has a live generation");
+        main(() -> {
+            tapListen();
+            check(firstGate.grant() == 0 && audioOutput(firstGate) == null && !outputPlaying(firstGate, oldOutput), "Mute detaches, pauses and flushes before returning");
+            tapListen();
+            check(firstGate.grant() != 0 && firstGate.grant() != oldGrant, "Rapid regrant has a new generation");
+        });
+        await("Rapid regrant uses fresh decoder and AudioTrack", () -> playingAudio(firstGate) && audioOutput(firstGate) != oldOutput, 10000);
+        check(audioSession(firstPlayer, firstGate) != oldSession && !outputPlaying(firstGate, oldOutput), "Old decoder/output never reused after deny/regrant");
+        check(counter(0) == plays && host.reading("stream_ready"), "Listening changes leave the same live video/RTSP session");
         phase("params");
         await("Parameter reset invalidates video and Talk", () -> !host.reading("stream_ready") && !talkEnabled(), 7000);
         check(counter(0) == plays, "Parameter reset stays in the same RTSP session");
@@ -156,6 +173,7 @@ public final class AndroidIntegrationTest extends Instrumentation {
 
         // The SDK destroys the native view on the UI thread and delivers a closure on its worker later.
         main(() -> host.detach(activity));
+        check(firstGate.grant() == 0 && audioOutput(firstGate) == null, "Native detach immediately revokes listening output");
         show(); Host.Request second = host.latest;
         check(second != first && !second.key.equals(first.key), "Show after destruction creates a new request");
         plugin.onEvent("overlay.closed", Collections.singletonMap("key", first.key));
@@ -167,9 +185,12 @@ public final class AndroidIntegrationTest extends Instrumentation {
         await("Second physical overlay connects", () -> counter(0) > priorPlays, 20000);
         phase("b");
         await("Second overlay decodes", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+        StreamPlayer secondPlayer = player(); AudioGate<?> secondGate = audioGate(secondPlayer);
+        main(this::tapListen); await("Second viewer accepts synthetic PCM", () -> playingAudio(secondGate), 10000);
         phase("drop");
         await("Second drop invalidates playback", () -> !host.reading("stream_ready") && !talkEnabled(), 10000);
         plugin.execute("hide", Collections.emptyMap());
+        check(secondGate.grant() == 0 && audioOutput(secondGate) == null, "Hide immediately revokes listening during reconnect");
         main(() -> host.detach(activity));
         await("All RTSPS transports closed", () -> counter(1) == 0, 10000);
         int newPlays = counter(0);
@@ -189,6 +210,45 @@ public final class AndroidIntegrationTest extends Instrumentation {
         check(host.metric("playback_attempts") == 4 && host.metric("playback_ready") == 2 && host.metric("playback_timeout") == 0, "TLS rejection is failure, not readiness or timeout");
         plugin.execute("hide", Collections.emptyMap()); main(() -> host.detach(activity));
         check(counter(2) == 0, "Failure never starts microphone");
+    }
+
+    // Inspect the real player/audio gate only in this synthetic fixture. No
+    // production counters, hooks, microphone or additional entity publication.
+    private static Object field(Object owner, String name) {
+        try { java.lang.reflect.Field f = owner.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(owner); }
+        catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+    private StreamPlayer player() {
+        AtomicReference<StreamPlayer> result = new AtomicReference<>();
+        main(() -> result.set((StreamPlayer) field(host.attached, "player")));
+        if (result.get() == null) throw new AssertionError("Player not attached"); return result.get();
+    }
+    private static AudioGate<?> audioGate(StreamPlayer player) { return (AudioGate<?>) field(player, "audioGate"); }
+    private static Object audioOutput(AudioGate<?> gate) { synchronized (gate) { return field(gate, "output"); } }
+    private static Object audioSession(StreamPlayer player, AudioGate<?> gate) {
+        // Called on the stable fixture connection; the AAC worker has acquired
+        // this gate while processing packets, publishing the session reference.
+        synchronized (gate) {
+            for (Object decoder : ((Map<?, ?>) field(player, "decoders")).values()) {
+                Object incoming = field(decoder, "incomingAudio");
+                if (incoming != null) return field(incoming, "session");
+            }
+            return null;
+        }
+    }
+    private static boolean outputPlaying(AudioGate<?> gate, Object output) {
+        synchronized (gate) { return output != null && Boolean.TRUE.equals(field(output, "playing")); }
+    }
+    private static boolean playingAudio(AudioGate<?> gate) {
+        synchronized (gate) {
+            Object output = audioOutput(gate);
+            if (output == null) return false;
+            return Boolean.TRUE.equals(field(output, "playing")) && Boolean.TRUE.equals(field(output, "acceptedPcm"));
+        }
+    }
+    private void tapListen() {
+        View button = host.attached.findViewWithTag("Listen");
+        if (!(button instanceof ImageButton) || !button.performClick()) throw new AssertionError("Listen control unavailable");
     }
 
     private void refreshMetrics() {

@@ -64,6 +64,7 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
         ImageButton back = button("Close"); back.setOnClickListener(v -> { dispose(); closeAction.run(); }); buttons.addView(back, cell());
         ImageButton setup = button("Setup"); setup.setOnClickListener(v -> { dispose(); setupAction.accept(""); }); buttons.addView(setup, cell());
         listen = button(listeningMuted ? "Listen" : "Mute"); listen.setOnClickListener(v -> {
+            if (IncomingAudio.UNAVAILABLE.contentEquals(status.getText())) { statusError = false; status.setVisibility(GONE); }
             audioInterrupted = false; listeningMuted = !listeningMuted; styleListen(); applyMute();
         }); buttons.addView(listen, cell());
         talk = button(settings.talkEnabled ? "Talk" : "Talk disabled"); talk.setEnabled(settings.talkEnabled);
@@ -224,6 +225,10 @@ final class CameraView extends FrameLayout implements TextureView.SurfaceTexture
         StreamPlayer previous = player; player = null; if (previous != null) { previous.close(); endTalk(); }
         StreamPlayer next = new StreamPlayer(settings, new Surface(st), new StreamPlayer.Listener() {
             public void status(String text, boolean error) { postPlayback(token, () -> showMessage(text, error)); }
+            public void audioFailed(long grant) { postPlayback(token, () -> {
+                StreamPlayer current = player;
+                if (current != null && current.audioCurrent(grant)) showMessage(IncomingAudio.UNAVAILABLE, true);
+            }); }
             public void discovered(List<DiscoveredCamera> cameras, List<String> streams) { playbackCallbacks.run(token, () -> { if (!disposed && !stopping) discovery.accept(cameras, streams); }); }
             public void size(int width, int height) { postPlayback(token, () -> { videoWidth = width; videoHeight = height; layoutImage(); }); }
             public void failed(boolean socketTimeout) { stopTalkForPlayback(token); postPlayback(token, () -> { terminalFailure = true; markNotReady(); playbackCallbacks.next(); if (player != null) { player.close(); player = null; } endTalk(); talk.setEnabled(false); playbackFailure.accept(socketTimeout); }); }
