@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Offline protocol/layout/settings tests and mock HTTPS API tests. Never contacts Protect."""
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import struct
-from urllib.request import urlopen
+from test_dependency import ensure_json_jar
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build' / 'tests'
@@ -105,13 +104,7 @@ assert 'abandonAudioFocusRequest' in focus_source and 'request == owner[0]' in f
 assert 'setStreamVolume' not in focus_source and 'saveSettings' not in focus_source, 'Audio focus never changes saved volume'
 
 # Test-only JSON.org dependency; not bundled into the plugin (Android supplies org.json).
-url = 'https://repo.maven.apache.org/maven2/org/json/json/20250517/json-20250517.jar'
-jar = BUILD / 'json-20250517.jar'
-checksum = urlopen(url + '.sha1', timeout=30).read().decode().strip().split()[0]
-if not jar.exists() or hashlib.sha1(jar.read_bytes()).hexdigest() != checksum:
-    content = urlopen(url, timeout=30).read()
-    assert hashlib.sha1(content).hexdigest() == checksum
-    jar.write_bytes(content)
+jar = ensure_json_jar(BUILD)
 
 store = BUILD / 'test-localhost.p12'
 if not store.exists():
