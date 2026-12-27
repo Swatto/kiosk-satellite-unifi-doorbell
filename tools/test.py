@@ -37,6 +37,8 @@ for setting in manifest['settings']:
     if setting['type'] == 'secret':
         assert setting['default'] == ''
 assert next(s for s in manifest['settings'] if s['key'] == 'talkEnabled')['default'] is False
+mic_source = next(s for s in manifest['settings'] if s['key'] == 'talkMicSource')
+assert mic_source['default'] == 'Voice communication' and mic_source['options'] == ['Voice communication', 'Microphone (raw)']
 assert next(s for s in manifest['settings'] if s['key'] == 'metricsEnabled')['default'] is False
 assert [command['id'] for command in manifest['commands']] == ['show', 'hide'], 'Remote open/close; retained show ID preserves host visibility choices'
 assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell'
@@ -64,7 +66,7 @@ assert next(s for s in manifest['settings'] if s['key'] == 'lockEntity')['domain
 assert set(manifest['capabilities']) == {'overlay', 'host.read', 'ha', 'entities'}
 fields = {s['key']: s for s in manifest['settings']}
 assert fields['connectionState']['default'] == 'unvalidated'
-for key in ('cameraId', 'quality', 'sizing', 'viewport', 'controls', 'autoClose', 'controlSize', 'startMuted', 'muteWhileTalking', 'talkEnabled', 'talkLimit', 'lockEntity'):
+for key in ('cameraId', 'quality', 'sizing', 'viewport', 'controls', 'autoClose', 'controlSize', 'startMuted', 'muteWhileTalking', 'talkEnabled', 'talkMicSource', 'talkLimit', 'lockEntity'):
     assert fields[key]['visibleWhen'] == {'key': 'connectionState', 'equals': 'validated'}
 for key in ('horizontal', 'vertical'):
     assert fields[key]['visibleWhen'] == {'key': 'sizing', 'equals': 'Fill'}

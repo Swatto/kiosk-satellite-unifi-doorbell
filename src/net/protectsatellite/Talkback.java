@@ -32,6 +32,8 @@ final class Talkback implements AutoCloseable {
     private void run() {
         try {
             if (!settings.talkEnabled) throw new IOException("Two-way audio is disabled in plugin settings");
+            int sdk = android.os.Build.VERSION.SDK_INT;
+            int source = captureSource(settings.talkMicSource, sdk);
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 throw new SecurityException();
             if (!active()) return;
@@ -66,16 +68,25 @@ final class Talkback implements AutoCloseable {
             encoder = MediaCodec.createByCodecName(name); encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); encoder.start(); encoderStarted = true;
             int minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (minimum <= 0) throw new IOException("Microphone does not support the negotiated sample rate");
-            AudioRecord capture = new AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            AudioRecord.Builder captureBuilder = new AudioRecord.Builder().setAudioSource(source)
                 .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).setSampleRate(rate).build())
-                .setBufferSizeInBytes(Math.max(minimum * 2, rate / 5)).build();
+                .setBufferSizeInBytes(Math.max(minimum * 2, rate / 5));
+            // MIC is not privacy-sensitive by default. Android 11+ permits us
+            // to explicitly prohibit concurrent capture under platform policy.
+            if (sdk >= 30 && source == MediaRecorder.AudioSource.MIC) captureBuilder.setPrivacySensitive(true);
+            AudioRecord capture = captureBuilder.build();
             synchronized (gate) {
                 recorder = capture;
                 if (!active()) return;
                 if (capture.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("Microphone initialization failed");
+                if (capture.getAudioSource() != source) throw new IOException("Selected Talk microphone source is unavailable; no audio transmitted");
+                if (sdk >= 30 && source == MediaRecorder.AudioSource.MIC && !capture.isPrivacySensitive())
+                    throw new IOException("Private microphone capture is unavailable; no audio transmitted");
+                requirePcmFormat(rate, capture.getSampleRate(), capture.getChannelCount(), capture.getAudioFormat());
                 capture.startRecording();
             }
             if (capture.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IOException("Microphone is unavailable or in use");
+            if (!active()) return;
             listener.microphoneActive();
             listener.status("Microphone active — preparing audio", false);
             int sequence = new SecureRandom().nextInt(65536), ssrc = new SecureRandom().nextInt();
@@ -88,10 +99,11 @@ final class Talkback implements AutoCloseable {
                     ByteBuffer buffer = encoder.getInputBuffer(index);
                     if (buffer == null) throw new IOException("Encoder input unavailable");
                     int max = Math.min(pcm.length, buffer.capacity()) & ~1;
+                    if (max < 2) throw new IOException("Encoder cannot accept a PCM16 sample");
                     int n = capture.read(pcm, 0, max, AudioRecord.READ_NON_BLOCKING);
-                    if (n < 0) throw new IOException("Microphone capture failed; talkback stopped");
+                    int captured = pcmSamples(n, max);
                     buffer.clear(); if (n > 0) buffer.put(pcm, 0, n);
-                    encoder.queueInputBuffer(index, 0, n, samples * 1000000L / rate, 0); samples += n / 2;
+                    encoder.queueInputBuffer(index, 0, n, sampleTimeUs(samples, rate), 0); samples += captured;
                     if (n == 0) Thread.sleep(5);
                 }
                 for (;;) {
@@ -131,6 +143,22 @@ final class Talkback implements AutoCloseable {
             listener.finished();
         }
     }
+    static int captureSource(String mode, int sdk) throws IOException {
+        if (Settings.TALK_VOICE.equals(mode)) return MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+        if (!Settings.TALK_RAW.equals(mode)) throw new IOException("Unsupported Talk microphone source");
+        if (sdk < 30) throw new IOException("Microphone (raw) requires Android 11 or newer for private capture; choose Voice communication in Setup");
+        return MediaRecorder.AudioSource.MIC;
+    }
+    static void requirePcmFormat(int expectedRate, int rate, int channels, int encoding) throws IOException {
+        if (rate != expectedRate || channels != 1 || encoding != AudioFormat.ENCODING_PCM_16BIT)
+            throw new IOException("Microphone did not provide the requested mono PCM16 sample rate; no audio transmitted");
+    }
+    static int pcmSamples(int bytes, int limit) throws IOException {
+        if (bytes < 0) throw new IOException("Microphone capture failed; talkback stopped");
+        if (bytes > limit || (bytes & 1) != 0) throw new IOException("Microphone returned an invalid PCM16 frame; talkback stopped");
+        return bytes / 2;
+    }
+    static long sampleTimeUs(long samples, int rate) { return samples * 1000000L / rate; }
     public void close() {
         synchronized (gate) {
             closed.set(true);

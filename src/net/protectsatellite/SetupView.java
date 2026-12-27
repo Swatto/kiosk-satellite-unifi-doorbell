@@ -81,6 +81,8 @@ final class SetupView extends FrameLayout implements Application.ActivityLifecyc
         flag(audio, "Start with listening muted", "startMuted", initial.startMuted);
         flag(audio, "Mute listening while talking", "muteWhileTalking", initial.muteWhileTalking);
         flag(audio, "Enable two-way audio", "talkEnabled", initial.talkEnabled);
+        preference(audio, "Talk microphone source", "talkMicSource", initial.talkMicSource, Settings.TALK_VOICE, Settings.TALK_RAW);
+        audio.addView(text("Try Microphone (raw) on Android 11+ if Talk is quiet; it can increase echo or background noise. No automatic fallback.", 14));
         slider(audio, "Microphone auto-off (seconds)", "talkLimit", initial.talkLimit, 5, 60, 5);
         audio.addView(text("Other apps may lower their audio while listening or talking. Kiosk Satellite's built-in music is unaffected.", 14));
         LinearLayout diagnostics = section(content, "Local diagnostics", false);
