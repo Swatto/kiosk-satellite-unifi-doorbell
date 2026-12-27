@@ -174,21 +174,8 @@ final class StreamPlayer implements AutoCloseable {
         if (p.payloadType != decoder.track.payload) return;
         if (decoder.video) {
             byte[] frame = "H265".equals(decoder.track.codec) ? h265.accept(p) : h264.accept(p);
-            if (frame != null) decoder.input(frame, p.timestamp);
-        } else {
-            // RFC 3640 AAC-hbr with 13-bit size and 3-bit index; no fragmentation.
-            if (p.length < 4) throw new IOException("Truncated AAC access-unit header");
-            int bits = Protocol.u16(p.data, p.offset);
-            if (bits == 0 || bits % 16 != 0 || bits > 4096) throw new IOException("Unsupported AAC RTP header layout");
-            int count = bits / 16, at = p.offset + 2 + bits / 8;
-            if (at > p.offset + p.length) throw new IOException("Truncated AAC header block");
-            for (int i = 0; i < count; i++) {
-                int size = Protocol.u16(p.data, p.offset + 2 + i * 2) >>> 3;
-                if (size == 0 || at + size > p.offset + p.length) throw new IOException("Fragmented AAC audio is not supported");
-                decoder.input(Arrays.copyOfRange(p.data, at, at + size), (p.timestamp + i * 1024L) & 0xffffffffL); at += size;
-            }
-            if (at != p.offset + p.length) throw new IOException("Unsupported AAC packet trailer");
-        }
+            if (frame != null && !closed.get()) decoder.videoDecoder.input(frame, p.timestamp);
+        } else Protocol.aac(p, decoder);
     }
     public void close() {
         closed.set(true); readiness.invalidate(); setAudible(false);
@@ -220,12 +207,14 @@ final class StreamPlayer implements AutoCloseable {
             try { old.release(); } catch (RuntimeException ignored) {}
         }
     }
-    private final class Decoder implements AutoCloseable {
+    private final class Decoder implements AutoCloseable, Protocol.AacUnitConsumer {
         final Sdp.Track track; final boolean video;
         MediaCodec codec; PcmOutput audio; VideoDecoder videoDecoder;
+        private final MediaCodec.BufferInfo audioInfo;
         long epoch = -1; boolean started;
         Decoder(Sdp.Track track, boolean video) throws Exception {
             this.track = track; this.video = video;
+            audioInfo = video ? null : new MediaCodec.BufferInfo();
             try {
                 MediaFormat format;
                 if (video) {
@@ -249,56 +238,47 @@ final class StreamPlayer implements AutoCloseable {
                 codec.configure(format, null, null, 0); codec.start(); started = true;
             } catch (Exception e) { close(); throw e; }
         }
-        void input(byte[] data, long timestamp) throws Exception {
+        public void inputAudio(byte[] data, int offset, int length, long timestamp) throws Exception {
             if (closed.get()) return;
-            if (video) { videoDecoder.input(data, timestamp); return; }
-            drain();
+            drainAudio();
             int index = codec.dequeueInputBuffer(10000);
             if (index < 0) return; // Drop rather than build latency without bounds.
             ByteBuffer buffer = codec.getInputBuffer(index);
-            if (buffer == null || data.length > buffer.capacity()) throw new IOException("Encoded frame exceeds decoder input capacity");
-            buffer.clear(); buffer.put(data);
+            if (buffer == null || length > buffer.capacity()) throw new IOException("Encoded frame exceeds decoder input capacity");
+            buffer.clear(); buffer.put(data, offset, length);
             if (epoch < 0) epoch = timestamp;
-            codec.queueInputBuffer(index, 0, data.length, ((timestamp - epoch) & 0xffffffffL) * 1000000L / track.rate, 0);
-            drain();
+            codec.queueInputBuffer(index, 0, length, ((timestamp - epoch) & 0xffffffffL) * 1000000L / track.rate, 0);
+            drainAudio();
         }
-        void drain() throws Exception {
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        private void drainAudio() throws Exception {
+            MediaCodec.BufferInfo info = audioInfo;
             for (;;) {
                 int index = codec.dequeueOutputBuffer(info, 0);
                 if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break;
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat format = codec.getOutputFormat();
-                    if (video) {
-                        int width = format.getInteger(MediaFormat.KEY_WIDTH), height = format.getInteger(MediaFormat.KEY_HEIGHT);
-                        if (format.containsKey("crop-right")) width = format.getInteger("crop-right") - format.getInteger("crop-left") + 1;
-                        if (format.containsKey("crop-bottom")) height = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1;
-                        listener.size(width, height);
-                    } else {
-                        releaseAudio();
-                        int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE), count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-                        if (count != 1 && count != 2) throw new IOException("Unsupported decoded audio channel count");
-                        if (format.containsKey(MediaFormat.KEY_PCM_ENCODING) && format.getInteger(MediaFormat.KEY_PCM_ENCODING) != AudioFormat.ENCODING_PCM_16BIT)
-                            throw new IOException("Unsupported decoded PCM format");
-                        int mask = count == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
-                        int minimum = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
-                        if (minimum <= 0) throw new IOException("Audio output configuration unavailable");
-                        audio = new PcmOutput(new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                            .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                            .setBufferSizeInBytes(Math.max(minimum, rate * count / 5)).setTransferMode(AudioTrack.MODE_STREAM).build());
-                        audioGate.attach(audio);
-                    }
+                    releaseAudio();
+                    int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE), count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    if (count != 1 && count != 2) throw new IOException("Unsupported decoded audio channel count");
+                    if (format.containsKey(MediaFormat.KEY_PCM_ENCODING) && format.getInteger(MediaFormat.KEY_PCM_ENCODING) != AudioFormat.ENCODING_PCM_16BIT)
+                        throw new IOException("Unsupported decoded PCM format");
+                    int mask = count == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+                    int minimum = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minimum <= 0) throw new IOException("Audio output configuration unavailable");
+                    audio = new PcmOutput(new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                        .setBufferSizeInBytes(Math.max(minimum, rate * count / 5)).setTransferMode(AudioTrack.MODE_STREAM).build());
+                    audioGate.attach(audio);
                 } else if (index >= 0) {
                     try {
-                        if (video) lastVideoFrame = System.nanoTime();
-                        else if (audio != null && info.size > 0) {
+                        if (audio != null && info.size > 0) {
                             ByteBuffer pcm = codec.getOutputBuffer(index); PcmOutput target = audio;
                             if (pcm != null) {
                                 pcm.position(info.offset); pcm.limit(info.offset + info.size);
                                 audioGate.write(target, () -> { if (!closed.get()) target.write(pcm, info.size); });
                             }
                         }
-                    } finally { codec.releaseOutputBuffer(index, video && !closed.get()); }
+                    } finally { codec.releaseOutputBuffer(index, false); }
                 }
             }
         }
