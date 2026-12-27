@@ -89,6 +89,7 @@ public final class CoreTest {
         check(new Protocol.H264().accept(new Protocol.Rtp(aggregation)).length == 12, "H264 aggregation");
         byte[] malformed = Protocol.rtp(new byte[] {24, 0, 100, 1}, 5, 11, 0, 96);
         rejects(() -> new Protocol.H264().accept(new Protocol.Rtp(malformed)), "invalid H264 aggregation");
+        AacPacketTest.run();
         byte[] adts = Protocol.adts(new byte[] {1, 2, 3}, 16000, 1);
         check(adts.length == 10 && (adts[0] & 255) == 255 && (adts[1] & 255) == 241, "AAC ADTS header");
         check((((adts[3] & 3) << 11) | ((adts[4] & 255) << 3) | ((adts[5] & 255) >>> 5)) == 10, "AAC ADTS length");

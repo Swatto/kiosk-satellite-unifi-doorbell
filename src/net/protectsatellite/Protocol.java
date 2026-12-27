@@ -74,6 +74,33 @@ final class Protocol {
         for (int i = 0; i < 4; i++) { b[4 + i] = (byte) (timestamp >>> (24 - i * 8)); b[8 + i] = (byte) (ssrc >>> (24 - i * 8)); }
         System.arraycopy(payload, 0, b, 12, payload.length); return b;
     }
+    interface AacUnitConsumer {
+        /** Consume synchronously; do not retain or mutate the borrowed packet. */
+        void inputAudio(byte[] data, int offset, int length, long timestamp) throws Exception;
+    }
+    /** RFC 3640 AAC-hbr with 13-bit size and 3-bit index; no fragmentation. */
+    static void aac(Rtp p, AacUnitConsumer consumer) throws Exception {
+        if (p.length < 4) throw new IOException("Truncated AAC access-unit header");
+        int bits = u16(p.data, p.offset);
+        if (bits == 0 || bits % 16 != 0 || bits > 4096) throw new IOException("Unsupported AAC RTP header layout");
+        int count = bits / 16, start = p.offset + 2 + bits / 8, end = p.offset + p.length;
+        if (start > end) throw new IOException("Truncated AAC header block");
+        // Validate the entire packet before feeding the codec. The second pass
+        // reads only the bounded AU headers, not their payloads.
+        int at = start;
+        for (int i = 0; i < count; i++) {
+            int size = u16(p.data, p.offset + 2 + i * 2) >>> 3;
+            if (size == 0 || size > end - at) throw new IOException("Fragmented AAC audio is not supported");
+            at += size;
+        }
+        if (at != end) throw new IOException("Unsupported AAC packet trailer");
+        at = start;
+        for (int i = 0; i < count; i++) {
+            int size = u16(p.data, p.offset + 2 + i * 2) >>> 3;
+            consumer.inputAudio(p.data, at, size, (p.timestamp + i * 1024L) & 0xffffffffL);
+            at += size;
+        }
+    }
     static final class H264 {
         private final ByteArrayOutputStream frame = new ByteArrayOutputStream();
         private boolean fragment, damaged;
