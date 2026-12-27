@@ -37,6 +37,7 @@ for setting in manifest['settings']:
     if setting['type'] == 'secret':
         assert setting['default'] == ''
 assert next(s for s in manifest['settings'] if s['key'] == 'talkEnabled')['default'] is False
+assert next(s for s in manifest['settings'] if s['key'] == 'metricsEnabled')['default'] is False
 assert [command['id'] for command in manifest['commands']] == ['show', 'hide'], 'Remote open/close; retained show ID preserves host visibility choices'
 assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell'
 assert manifest['commands'][0]['title'] == 'Open Protect doorbell'

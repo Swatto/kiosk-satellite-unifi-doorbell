@@ -7,7 +7,7 @@ import java.util.*;
 final class SetupPreferences {
     static final Set<String> KEYS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "sizing", "viewport", "horizontal", "vertical", "controls", "controlSize", "autoClose",
-        "startMuted", "muteWhileTalking", "talkEnabled", "talkLimit", "lockEntity")));
+        "startMuted", "muteWhileTalking", "talkEnabled", "talkLimit", "lockEntity", "metricsEnabled")));
     static Map<String, Object> merge(Map<String, Object> original, Map<String, Object> changes) {
         Map<String, Object> next = new HashMap<>(original);
         for (String key : changes.keySet()) {

@@ -12,7 +12,7 @@ final class Settings {
     private final boolean validStreamPin;
     final float horizontal, vertical;
     final int controlSize, talkLimit, autoCloseSeconds;
-    final boolean startMuted, muteWhileTalking, talkEnabled;
+    final boolean startMuted, muteWhileTalking, talkEnabled, metricsEnabled;
 
     Settings(Map<String, Object> m) {
         try {
@@ -82,6 +82,7 @@ final class Settings {
         startMuted = flag(m, "startMuted", true);
         muteWhileTalking = flag(m, "muteWhileTalking", true);
         talkEnabled = flag(m, "talkEnabled", false);
+        metricsEnabled = flag(m, "metricsEnabled", false);
     }
     void requireConnection() {
         if (console.getHost().endsWith(".invalid") || apiKey.isEmpty())

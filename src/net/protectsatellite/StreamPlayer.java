@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** RTSPS/TCP receiver. Android MediaCodec decodes H264/H265 and AAC; no external service. */
 final class StreamPlayer implements AutoCloseable {
-    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason) { failed(); } default void retrying(String reason, long delayMs) {} default void ready(long generation) {} }
+    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(boolean socketTimeout); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason, boolean socketTimeout) { failed(socketTimeout); } default void retrying(String reason, long delayMs) {} default void ready(long generation) {} }
     private final Settings settings;
     private final Surface surface;
     private final Listener listener;
@@ -54,8 +54,9 @@ final class StreamPlayer implements AutoCloseable {
                     if (retryDelay >= 0) listener.retrying(reason, retryDelay);
                     else {
                         listener.status(reason, true);
-                        if (FailureRouting.setup(e, connecting)) listener.connectionFailed(reason);
-                        else listener.failed();
+                        boolean timeout = e instanceof SocketTimeoutException;
+                        if (FailureRouting.setup(e, connecting)) listener.connectionFailed(reason, timeout);
+                        else listener.failed(timeout);
                     }
                 } finally { cleanupAttempt(); }
                 if (retryDelay < 0 || closed.get()) return;
@@ -231,7 +232,7 @@ final class StreamPlayer implements AutoCloseable {
                     videoDecoder = new VideoDecoder(track, surface, new Listener() {
                         public void status(String message, boolean error) { listener.status(message, error); }
                         public void size(int width, int height) { listener.size(width, height); }
-                        public void failed() { listener.failed(); }
+                        public void failed(boolean socketTimeout) { listener.failed(socketTimeout); }
                         public void decoderFallback() { onDecoderTransition(); }
                     }, closed, StreamPlayer.this::onVideoFrame);
                     return;
