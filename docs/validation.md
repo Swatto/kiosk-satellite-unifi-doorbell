@@ -7,7 +7,7 @@ The plugin controls private audio/video and may invoke a real Home Assistant loc
 | Lane | Run | What it proves | What it cannot prove |
 | --- | --- | --- | --- |
 | JVM | `python3 tools/test.py` | Protocol/URI parsing, TLS API pin, RTP coverage, retry policy, readiness tokens, audio output gate, overlay request state, HA lock timeout/snapshot and existing regressions | Android UI, audio/codec implementation, actual host scheduling |
-| Android integration | `python3 tools/test_android.py --serial DEVICE` | Native overlay + TextureView, Android MediaCodec, synthetic H.264/AAC over a local HTTPS/RTSPS server, delayed video, in-band resolution change, real disconnect/reconnect, stale native close, hide cancellation and muted/default lazy AAC, PCM accepted by a fresh output after rapid deny/regrant, and no automatic talk requests | Real KS host/discovery, network/VLAN, hardware codec support, actual microphone/speaker, HA lock service |
+| Android integration | `python3 tools/test_android.py --serial DEVICE` | Native overlay + TextureView, Android MediaCodec, synthetic H.264/AAC over a local HTTPS/RTSPS server, in-memory synthetic PCM-to-AAC encoding and ADTS framing, delayed video, in-band resolution change, real disconnect/reconnect, stale native close, hide cancellation, default-muted lazy AAC, PCM accepted by a fresh output after rapid deny/regrant, and no automatic talk requests | Real KS host/discovery, network/VLAN, hardware codec support, actual microphone/speaker, HA lock service |
 | Pilot | Checklist below on a real KS device | Actual deployment and remaining interoperability, audio/lock safety, performance | Other device/firmware combinations |
 
 Both automated lanes run in `.github/workflows/ci.yml`. The Android lane starts a clean API 35 x86_64 emulator (KVM); there is no connection to real Protect and no access to HA. The test APK includes the compile-time SDK only as a **fake host**, not the Kiosk Satellite implementation, and is never bundled in the plugin ZIP. No microphone permission is declared; the mock rejects any talkback request. Generated media is a solid synthetic red image, two resolutions, and silent AAC. No fixture secret is reusable.
@@ -23,9 +23,32 @@ python3 tools/test_android.py --serial emulator-5554  # replace the serial for a
 
 The runner builds a fresh signed test APK, creates ephemeral loopback-only servers and uses ADB reverse for three temporary TCP ports. It restores those mappings and uninstalls only its own test APK. It refuses to overwrite an existing `net.protectsatellite.test` package; explicitly uninstall that **test** package first if a previous interrupted test left it behind. Never pass a serial for a device you do not own. `--build-only` creates the test APK without contacting a device. In CI diagnostic logs are uploaded on failure. They contain synthetic data only. The package under test runs the real plugin sources but not the installed Kiosk host or production DEX class loader.
 
+## Quick pilot before replacing the original
+
+Allow around 10–15 minutes of active testing plus configuration or network
+recovery time. This is a first check, not the full stable-release gate below.
+
+- Record actual kiosk/KS/Android ROM and Protect/camera versions, selected codec
+  and quality. Keep the previous known-good package/settings and a separately
+  verified RTSPS identity before any uninstall; follow the
+  [migration and rollback steps](../README.md#migration-and-rollback).
+  Leave the lock setting blank. Do not update either baseline during comparison.
+- Open the viewer three times per version under the same stream and conditions.
+  Compare time to the first **physically visible image**, not the readiness
+  sensor or aggregate decoder acknowledgment. Check steady playback and close.
+- Compare explicit Talk with Voice communication and, on Android 11+, raw MIC
+  on the same phrase, distance and speaker level. Use a quiet baseline and
+  repeat while listening before Talk, with mute-while-talking enabled. Verify
+  stop, mute, audio focus, background, duration limit and network/reconnect
+  behavior; no microphone must restart automatically. Do not record speech.
+- CPU/RAM observations or local metrics may be useful but are optional and
+  remain local. Do not export reports or touch a physical lock. Stop/revert
+  on privacy, playback or stability failures; use the full checklist before
+  declaring a stable release.
+
 ## Real installation pilot (required before a stable release)
 
-Use a spare kiosk first. Retain the previous known-good ZIP and settings. Install the candidate version through the normal Kiosk Satellite plugin path, and verify you can revert to the old ZIP. Keep physical door access independent of the test; leave the lock setting blank for all video/audio cases. Start with low/medium quality.
+Use a spare kiosk first. Retain the previous known-good ZIP and settings. Install the candidate using the [pre-release ZIP instructions](../README.md#release-candidate-zip-pilot) and verify you can revert to the old ZIP. Keep physical door access independent of the test; leave the lock setting blank for all video/audio cases. Start with low/medium quality.
 
 Record each observation and mark **PASS / FAIL / NOT RUN**. Failures of audio privacy, wrong lock state/operation, persistent failure to close or reconnect, crash, or loss of the normal HA dashboard are stop conditions; revert to the previous version rather than continue testing.
 
@@ -39,9 +62,10 @@ Record each observation and mark **PASS / FAIL / NOT RUN**. Failures of audio pr
 | V6 | Cancel while retrying | Repeat drop; issue `hide` during reconnect and restore network. No overlay, video/audio, reconnection or microphone should return. Open again deliberately. |
 | V7 | Permanent errors | Use a separate test configuration with wrong API pin/key or an unsupported stream. Expect bounded actionable error with no secret and no endless reconnect. Restore valid settings afterward. |
 | A1 | Listen/focus | While another approved audio app is playing, open viewer with both start-muted modes and toggle Listen/Mute. Verify no sound until authorized focus; when another app takes focus or kiosk loses window focus, listening stops silently and user must explicitly resume. Verify prior audio app behavior after close. |
-| A4 | Lazy incoming audio | Keep start-muted enabled; verify video and doorbell UI without listening. Unmute once, then rapidly mute/unmute; listen for no old PCM burst, confirm video/RTSP stays open and listening resumes only under fresh permission. Repeat while Talk mutes listening, on audio focus loss, and on Close/background/reconnect. On low-end hardware compare muted CPU/PSS and unmute delay/video stutter against the eager baseline with the same stream. A synthetic PCM write proves software acceptance only, not physical audio or network packet freshness. |
 | A2 | Explicit Talk | After video ready and with the intended device at the door, explicitly enable Talk; test both directions. Check microphone privacy indicator, configured duration limit and stop control. No mic before video ready or after closing. Test start-muted and mute-while-talking combinations. |
 | A3 | Interrupt Talk | During explicit test Talk, repeat V4/V5, close with each V3 route, background app and take audio focus. Ensure remote sound stops and microphone indicator clears; recovery must not restart microphone; a new explicit tap is required. |
+| A4 | Talk microphone source comparison | On an approved spare or pilot kiosk, compare **Voice communication** (default) and **Microphone (raw)** on Android 11+, using the same phrase, speaker setting, distance and quiet environment with a person near the doorbell speaker. Stop each session, re-open deliberately and compare perceived level, clarity and echo; compare against the Protect phone app with the same doorbell speaker setting to isolate the original plugin path. Keep mute-while-talking enabled; verify hardware microphone mute, host software mute and any concurrent capture behavior rather than assume they work. Confirm no speech or microphone activity before explicit Talk, after Close/background/recovery, or during a denied permission. On older Android, raw must fail before capture without falling back; legacy remains available. Do not record/export speech; use local qualitative notes only. Revert to Voice communication if echo, privacy or stability is worse. |
+| A5 | Lazy incoming audio | Keep start-muted enabled; verify video and doorbell UI without listening. Unmute once, then rapidly mute/unmute; listen for no old PCM burst, confirm video/RTSP stays open and listening resumes only under fresh permission. Repeat while Talk mutes listening, on audio focus loss, and on Close/background/reconnect. On low-end hardware compare muted CPU/PSS and unmute delay/video stutter against the eager baseline with the same stream. A synthetic PCM write proves software acceptance only, not physical audio or network packet freshness. |
 | H1 | HA sensor semantics | Compare `viewer_open` (requested/open overlay) and `stream_ready` (decoded video in current generation) in HA history for V2–V6; also check plug-in restart/reinstall and no stale state. |
 | L1 | Virtual lock success | Use an HA test/virtual lock with known locked/unlocked state, never a production entry point. Tap once each direction, confirm service call and subscription state. Duplicate rapid taps must not send extra calls. |
 | L2 | Virtual lock timeout/stale update | Make the virtual confirmation late or unavailable, change state externally while a tap is pending. Busy clears after timeout/refresh; no automatic service retry or inversion from stale state. Check closing/reopening cancels late callbacks. |
@@ -60,7 +84,7 @@ KS version / Android version / device model:
 Protect version / camera model / selected quality and codec:
 HA version / virtual lock only (yes/no):
 Network topology (no private addresses):
-Cases: V1..V7, A1..A3, H1, L1..L3, P1 (PASS / FAIL / NOT RUN; evidence)
+Cases: V1..V7, A1..A5, H1, H2, L1..L3, P1 (PASS / FAIL / NOT RUN; evidence)
 Performance baseline and candidate: 20 samples, median/p95 first frame, CPU/PSS, post-close sockets
 Failures (redacted), rollback performed, open risks:
 Pilot decision: approve / reject / blocked

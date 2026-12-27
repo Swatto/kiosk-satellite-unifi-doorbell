@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Offline protocol/layout/settings tests and mock HTTPS API tests. Never contacts Protect."""
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import struct
-from urllib.request import urlopen
+from test_dependency import ensure_json_jar
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build' / 'tests'
@@ -18,7 +17,7 @@ def run(*args):
     subprocess.run(list(args), check=True, cwd=ROOT)
 
 manifest = json.loads((ROOT / 'kiosk-satellite-plugin.json').read_text())
-assert manifest['author'] == 'Mark Andrew'
+assert manifest['author'] == 'Swatto (based on Mark Andrew)' and manifest['license'] == 'Apache-2.0'
 assert manifest['icon'] == 'icon.png', 'Icon paths are relative to assets/'
 icon = (ROOT / 'assets' / manifest['icon']).read_bytes()
 assert icon[:8] == b'\x89PNG\r\n\x1a\n' and icon[12:16] == b'IHDR'
@@ -37,9 +36,17 @@ for setting in manifest['settings']:
     if setting['type'] == 'secret':
         assert setting['default'] == ''
 assert next(s for s in manifest['settings'] if s['key'] == 'talkEnabled')['default'] is False
+mic_source = next(s for s in manifest['settings'] if s['key'] == 'talkMicSource')
+assert mic_source['default'] == 'Voice communication' and mic_source['options'] == ['Voice communication', 'Microphone (raw)']
 assert next(s for s in manifest['settings'] if s['key'] == 'metricsEnabled')['default'] is False
 assert [command['id'] for command in manifest['commands']] == ['show', 'hide'], 'Remote open/close; retained show ID preserves host visibility choices'
-assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell'
+assert manifest['id'] == 'protect-camera' and manifest['name'] == 'UniFi Protect Doorbell (Swatto fork)'
+readme = (ROOT / 'README.md').read_text()
+install_docs = readme.split('## Install and update', 1)[1].split('## Set up', 1)[0]
+assert 'https://github.com/Swatto/kiosk-satellite-unifi-doorbell/releases' in install_docs
+assert 'https://github.com/Swatto/kiosk-satellite-unifi-doorbell`' in install_docs
+assert 'mark-andrew/kiosk-satellite-unifi-doorbell' not in install_docs, 'Install instructions must target this fork'
+assert 'https://github.com/mark-andrew/kiosk-satellite-unifi-doorbell' in readme.split('## License and acknowledgements', 1)[1]
 assert manifest['commands'][0]['title'] == 'Open Protect doorbell'
 assert manifest['minAndroidSdk'] == 26, 'AudioFocusRequest requires Android 8/API 26'
 # Source-level regression guards only: Android rendering is a separate device test.
@@ -64,7 +71,7 @@ assert next(s for s in manifest['settings'] if s['key'] == 'lockEntity')['domain
 assert set(manifest['capabilities']) == {'overlay', 'host.read', 'ha', 'entities'}
 fields = {s['key']: s for s in manifest['settings']}
 assert fields['connectionState']['default'] == 'unvalidated'
-for key in ('cameraId', 'quality', 'sizing', 'viewport', 'controls', 'autoClose', 'controlSize', 'startMuted', 'muteWhileTalking', 'talkEnabled', 'talkLimit', 'lockEntity'):
+for key in ('cameraId', 'quality', 'sizing', 'viewport', 'controls', 'autoClose', 'controlSize', 'startMuted', 'muteWhileTalking', 'talkEnabled', 'talkMicSource', 'talkLimit', 'lockEntity'):
     assert fields[key]['visibleWhen'] == {'key': 'connectionState', 'equals': 'validated'}
 for key in ('horizontal', 'vertical'):
     assert fields[key]['visibleWhen'] == {'key': 'sizing', 'equals': 'Fill'}
@@ -105,13 +112,7 @@ assert 'abandonAudioFocusRequest' in focus_source and 'request == owner[0]' in f
 assert 'setStreamVolume' not in focus_source and 'saveSettings' not in focus_source, 'Audio focus never changes saved volume'
 
 # Test-only JSON.org dependency; not bundled into the plugin (Android supplies org.json).
-url = 'https://repo.maven.apache.org/maven2/org/json/json/20250517/json-20250517.jar'
-jar = BUILD / 'json-20250517.jar'
-checksum = urlopen(url + '.sha1', timeout=30).read().decode().strip().split()[0]
-if not jar.exists() or hashlib.sha1(jar.read_bytes()).hexdigest() != checksum:
-    content = urlopen(url, timeout=30).read()
-    assert hashlib.sha1(content).hexdigest() == checksum
-    jar.write_bytes(content)
+jar = ensure_json_jar(BUILD)
 
 store = BUILD / 'test-localhost.p12'
 if not store.exists():

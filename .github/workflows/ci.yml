@@ -9,6 +9,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Test synthetic daily report
+        run: python3 tools/test_daily_report.py
+      - name: Test dependency download and verification
+        run: python3 tools/test_test_dependency.py
+      - name: Cache pinned JVM test dependency
+        uses: actions/cache@v4
+        with:
+          path: build/tests/json-20250517.jar
+          # Exact artifact digest; no restore-key fallback. test.py re-verifies bytes.
+          key: test-json-sha256-3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

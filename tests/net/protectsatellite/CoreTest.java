@@ -21,6 +21,7 @@ public final class CoreTest {
     static void near(float expected, float actual, String name) { check(Math.abs(expected - actual) < 0.01f, name); }
     public static void main(String[] args) throws Exception {
         PlaybackMetricsTest.run();
+        TalkCaptureTest.run();
         Map<String, Object> m = new HashMap<>();
         Settings defaults = new Settings(m);
         check(!defaults.talkEnabled && defaults.startMuted, "Safe defaults");

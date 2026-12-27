@@ -5,8 +5,9 @@ import java.net.URI;
 import java.util.Map;
 
 final class Settings {
+    static final String TALK_VOICE = "Voice communication", TALK_RAW = "Microphone (raw)";
     final URI console;
-    final String apiKey, certificatePin, streamCertificatePin, cameraId, cameraAddress, quality, sizing, viewport, controls, lockEntity, autoClose;
+    final String apiKey, certificatePin, streamCertificatePin, cameraId, cameraAddress, quality, sizing, viewport, controls, lockEntity, autoClose, talkMicSource;
     final URI streamPinEndpoint;
     final String streamFingerprint;
     private final boolean validStreamPin;
@@ -79,6 +80,9 @@ final class Settings {
         vertical = number(m, "vertical", 50, 0, 100) / 100f;
         controlSize = number(m, "controlSize", 56, 48, 96);
         talkLimit = number(m, "talkLimit", 20, 5, 60);
+        Object source = m.get("talkMicSource");
+        if (source != null && !(source instanceof String)) throw new IllegalArgumentException("Unsupported setting: talkMicSource");
+        talkMicSource = choice(m, "talkMicSource", TALK_VOICE, TALK_VOICE, TALK_RAW);
         startMuted = flag(m, "startMuted", true);
         muteWhileTalking = flag(m, "muteWhileTalking", true);
         talkEnabled = flag(m, "talkEnabled", false);

@@ -1,13 +1,15 @@
-# UniFi Protect Doorbell for Kiosk Satellite
+# UniFi Protect Doorbell for Kiosk Satellite — Swatto fork
 
-An independent Android plugin for live UniFi Protect doorbell video, listening
+This is the personal fork maintained at [Swatto/kiosk-satellite-unifi-doorbell](https://github.com/Swatto/kiosk-satellite-unifi-doorbell),
+based on Mark Andrew's independent Android plugin for live UniFi Protect doorbell video, listening
 and tap-to-toggle two-way audio. Connects directly to your Protect console—no
 Home Assistant camera integration, go2rtc, FFmpeg or external restreamer needed.
 Optional door-lock control uses Kiosk Satellite's existing Home Assistant connection.
 
-**Beta:** device and Protect firmware compatibility varies. Automated tests do
-not verify Android playback, microphone shutdown or visual rendering. Test these
-on your own device before relying on the plugin.
+**Beta:** device and Protect firmware compatibility varies. JVM and Android
+emulator tests use synthetic fixtures; real Kiosk Satellite, Protect playback,
+physical screen presentation and microphone/audio behavior still need a
+[real-device pilot](docs/validation.md).
 
 ## Requirements
 
@@ -30,33 +32,69 @@ device-tested**. Ordinary and unidentified cameras are excluded.
 
 ## Install and update
 
-### Community Plugins (Recommended)
+### Release candidate (ZIP pilot)
 
-UniFi Protect Doorbell is available in [Community Plugins](https://kiosksatellite.com/plugins/).
+Use the [Swatto fork releases](https://github.com/Swatto/kiosk-satellite-unifi-doorbell/releases)
+page, not the Community Plugins catalog. This fork is separate from the
+original plugin; no Community Plugins listing or endorsement is claimed.
+If another source is already installed, read [migration and rollback](#migration-and-rollback)
+before making changes.
 
-[![Install in Kiosk Satellite](https://kiosksatellite.com/img/badges/plugin-add.svg)](https://kiosksatellite.com/redirect/plugin/?repository=mark-andrew/kiosk-satellite-unifi-doorbell)
+1. Choose the intended **pre-release** tag and download its
+   `protect-camera-<version>.zip` and matching `.zip.sha256` asset from that
+   release. Verify the SHA-256 of the ZIP against the checksum (for example
+   `sha256sum -c FILE.zip.sha256`, substituting the actual file name).
+2. On the kiosk or Remote Admin, open **Plugin Manager > Developer Tools >
+   Install from ZIP**. Review the package and trust warning, then install.
+   Enable **UniFi Protect Doorbell (Swatto fork)** only when ready. Older
+   released packages retain their original tagged display metadata.
+3. Follow the [quick real-device pilot](docs/validation.md#quick-pilot-before-replacing-the-original).
+   Local ZIP installation is for testing; it is not repository verification and
+   does not receive repository updates automatically.
 
-Or search for **UniFi Protect Doorbell** under **Settings > Plugin Manager > Browse plugins**.
-
-### Manual repository installation
+### Stable repository installation (after a stable release is published)
 
 1. In Kiosk Satellite, open **Settings > Plugin Manager** and turn on **Enable Plugins**.
-2. Choose **Add plugin**, paste `https://github.com/mark-andrew/kiosk-satellite-unifi-doorbell`
+2. Choose **Add plugin**, paste `https://github.com/Swatto/kiosk-satellite-unifi-doorbell`
    and choose **Preview**.
-3. Review the source, permissions and README, then choose **Trust and install**.
-4. Enable **UniFi Protect Doorbell** and open its settings.
+3. Review the exact release, source, permissions and README, then choose
+   **Trust and install**. Enable **UniFi Protect Doorbell (Swatto fork)** and
+   open its settings.
 
-For local developer builds, use **Plugin Manager > Developer Tools > Install from ZIP**.
+The [Kiosk Satellite plugin guide](https://github.com/jxlarrea/kiosk-satellite-plugins/blob/main/docs/installing-plugins.md)
+explains that repository installation checks the latest **stable** GitHub release;
+drafts and pre-releases are excluded. Do not install a different repository
+because the intended candidate is absent from Preview.
 
-Update without uninstalling to retain your saved settings. The internal plugin
-ID remains `protect-camera`, and its Open command remains `show`, preserving
-existing action references. A new `hide` command exposes remote close without
-replacing the existing Open command. Release filenames therefore remain
-`protect-camera-<version>.zip`.
+### Migration and rollback
 
-Switching between local ZIP and repository installation may require uninstalling,
-which deletes saved settings. Record your preferences securely before switching;
-never include your API key in screenshots or issue reports.
+The fork keeps the internal plugin ID `protect-camera` and its existing
+Open/Close command IDs `show` and `hide`. The identity change does not rename
+settings keys, but this is not a guarantee of preservation across uninstall
+or a change of installation source.
+
+Before changing sources:
+
+- Record non-secret preferences, actual HA entity IDs, drawer shortcuts and
+  automations; keep the API key securely available or plan to create a new
+  revocable key. Kiosk configuration export does not include plugin settings.
+- Keep the exact previous known-good ZIP and checksum (including the original
+  plugin if that is your rollback), and ensure you know how to restore it.
+  Confirm stream TLS trust; independently verify the RTSPS certificate pin
+  if required (see [stream certificate verification](#stream-certificate-verification)).
+- Keep physical door access independent of the test; leave the lock setting blank.
+
+Kiosk Satellite requires uninstalling the old repository-installed plugin
+before replacing it with another repository using the same ID, or switching
+from a repository to a local ZIP. Uninstall deletes settings; the two plugins
+cannot be installed side by side on one kiosk. Allow for a reinstall when
+switching from ZIP to the fork's stable repository later. Re-enter settings,
+re-enable any intended action exposure and verify HA entities and automations;
+do not assume their IDs or shortcuts survived.
+
+For subsequent updates from the same source, use the normal review/update
+flow (or replace a local ZIP with another reviewed ZIP) to retain compatible
+settings. Never include your API key in screenshots, logs or issue reports.
 
 ## Set up
 
@@ -121,6 +159,19 @@ only its validated numeric address is saved internally.
   10 minutes and Off available. Touches and control activation reset the timer.
   Talk suspends it; a fresh interval begins after transmission has stopped.
 - **Listening during Talk:** can be muted to reduce feedback.
+- **Talk microphone source:** **Voice communication** is the unchanged default.
+  If your voice is quiet at the doorbell speaker, try **Microphone (raw)** on
+  Android 11 (API 30) or newer. This uses Android's MIC source, not a gain boost
+  or a guaranteed unprocessed hardware signal. Some custom ROMs provide much
+  lower levels on the call-oriented capture path, as [Kiosk Satellite documents](https://kiosksatellite.com/docs/microphone/).
+  On an Echo Show 8 Gen 1, raw is worth testing if the installed ROM is compatible;
+  the improvement is not yet verified on that hardware. Microphone tuning in
+  the host app is separate from this plugin's Talk capture. Raw may lose some
+  echo cancellation/noise processing, so keep **Mute listening while talking**
+  enabled (its unchanged default) and test for feedback. Raw requests Android's
+  privacy-sensitive capture on supported versions; older Android versions must
+  use Voice communication. An unavailable source or incompatible client PCM
+  format fails explicitly rather than automatically changing source.
 
 The plugin requests Android audio focus so other apps may lower or pause their
 audio. Incoming PCM is audible only if Android grants the focus request, and it
@@ -238,7 +289,10 @@ system trust, and there is no insecure compatibility setting.
 - High-quality streams may exceed the device's decoder capabilities. Software
   fallback may be slow; selecting medium or low quality may be necessary.
 - Simultaneous microphone use by KS voice features or other apps can conflict.
-  Long-running stability, latency and echo performance require device testing.
+  Raw capture requests privacy-sensitive Android input but plugin and host may
+  share an app process; hardware mute, host software mute, concurrent capture,
+  long-running stability, latency and echo must be checked on the actual device.
+  The plugin does not change host gain, routing, audio mode, or recording permission.
 
 ## Build and test
 
@@ -252,7 +306,7 @@ python3 tools/build.py --android-platform 35
 ```
 
 The build writes `dist/protect-camera-<version>.zip` and a SHA-256 checksum file.
-The release contains only the manifest, plugin DEX JAR and license. Tests, SDK
+The release contains the manifest, plugin DEX JAR, bundled assets and license. Tests, SDK
 JARs, logs, settings and generated test certificates are excluded.
 
 Tests download a versioned JSON.org JAR and generate test-only certificates under
@@ -279,5 +333,8 @@ Apache-2.0; see [LICENSE](LICENSE). SDK and build-tool provenance is documented 
 [sdk/README.md](sdk/README.md). The SDK is compile-time only; stock Kiosk Satellite
 supplies the runtime host classes.
 
-This is an independent community project, not an official Ubiquiti or Kiosk
-Satellite product. Product names and trademarks belong to their respective owners.
+Original plugin and design by Mark Andrew: [upstream repository (not this fork's distribution source)](https://github.com/mark-andrew/kiosk-satellite-unifi-doorbell).
+This fork contains independent modifications and is maintained by Swatto;
+upstream authorship, source attribution and Apache-2.0 licensing are preserved.
+It is not an official Ubiquiti or Kiosk Satellite product. Product names and
+trademarks belong to their respective owners.

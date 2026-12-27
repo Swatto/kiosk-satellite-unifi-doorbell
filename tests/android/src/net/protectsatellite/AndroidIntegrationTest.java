@@ -6,6 +6,11 @@ import android.app.Instrumentation;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import java.nio.ByteBuffer;
+import org.json.JSONObject;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
@@ -40,6 +45,7 @@ public final class AndroidIntegrationTest extends Instrumentation {
             Intent intent = new Intent(getTargetContext(), TestActivity.class);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity = (TestActivity) startActivitySync(intent);
+            syntheticTalkEncoder();
             runScenario();
             result.putString("stream", "\nPASS_ANDROID_INTEGRATION: " + checks + " assertions\n");
             code = Activity.RESULT_OK;
@@ -58,13 +64,60 @@ public final class AndroidIntegrationTest extends Instrumentation {
         }
     }
 
+    /** Encode generated silence in memory. No permission, microphone, AudioRecord or datagram. */
+    private void syntheticTalkEncoder() throws Exception {
+        final int rate = 16000;
+        byte[] pcm = new byte[rate / 50 * 2]; // 20ms of synthetic mono PCM16 silence.
+        MediaFormat format = MediaFormat.createAudioFormat("audio/mp4a-latm", rate, 1);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 64000);
+        format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4096);
+        MediaCodec encoder = MediaCodec.createEncoderByType("audio/mp4a-latm");
+        boolean started = false, produced = false, eos = false; long samples = 0;
+        try {
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); encoder.start(); started = true;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            TalkSession session = new TalkSession(new JSONObject().put("codec", "aac").put("samplingRate", rate).put("url", "udp://example.invalid:5000"));
+            long deadline = SystemClock.elapsedRealtime() + 5000;
+            while (!produced && SystemClock.elapsedRealtime() < deadline) {
+                int input = eos ? -1 : encoder.dequeueInputBuffer(10000);
+                if (input >= 0) {
+                    ByteBuffer buffer = encoder.getInputBuffer(input);
+                    if (buffer == null || buffer.capacity() < pcm.length) throw new AssertionError("Synthetic encoder input unavailable");
+                    buffer.clear();
+                    int flags = samples >= rate / 5 ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0;
+                    int bytes = flags == 0 ? pcm.length : 0;
+                    if (bytes > 0) buffer.put(pcm);
+                    encoder.queueInputBuffer(input, 0, bytes, Talkback.sampleTimeUs(samples, rate), flags);
+                    samples += Talkback.pcmSamples(bytes, pcm.length); eos = flags != 0;
+                }
+                int output = encoder.dequeueOutputBuffer(info, 10000);
+                if (output >= 0) {
+                    try {
+                        if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            ByteBuffer data = encoder.getOutputBuffer(output);
+                            if (data == null) throw new AssertionError("Synthetic encoder output unavailable");
+                            data.position(info.offset); data.limit(info.offset + info.size);
+                            byte[] encoded = new byte[info.size]; data.get(encoded);
+                            byte[] packet = session.packet(encoded, 1, Math.max(0, info.presentationTimeUs), 1, rate);
+                            check(packet.length == encoded.length + 7 && (packet[0] & 255) == 255 && ((packet[2] >>> 2) & 15) == 8,
+                                "Synthetic AAC encoder output retains 16kHz ADTS framing");
+                            produced = true;
+                        }
+                    } finally { encoder.releaseOutputBuffer(output, false); }
+                }
+            }
+            check(produced, "Synthetic PCM encoded without a microphone");
+        } finally { try { if (started) encoder.stop(); } finally { encoder.release(); } }
+    }
+
     private void runScenario() throws Exception {
         Map<String, Object> config = new HashMap<>();
         config.put("console", "https://127.0.0.1:" + args.getString("apiPort"));
         config.put("certificatePin", args.getString("pin"));
         config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("streamPin"));
         config.put("apiKey", "fixture-only-key"); config.put("cameraId", "fixture");
-        config.put("metricsEnabled", true); config.put("talkEnabled", true); config.put("startMuted", true); config.put("autoClose", "Off");
+        config.put("metricsEnabled", true); config.put("talkEnabled", true); config.put("talkMicSource", Settings.TALK_RAW); config.put("startMuted", true); config.put("autoClose", "Off");
         plugin = new ProtectPlugin(); plugin.start(host, config);
         check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Initially closed");
         await("Initial metrics snapshot", () -> host.metric("metrics_uptime_s") >= 0, 5000);
