@@ -9,6 +9,7 @@ final class MediaReliabilityTest {
         readiness();
         audioGate();
         listeningPolicy();
+        IncomingAudioTest.run();
         packetLoss();
         rtspRetry();
     }
@@ -30,53 +31,63 @@ final class MediaReliabilityTest {
     private static final class FakeOutput implements AudioGate.Output {
         boolean audible = true;
         int writes, silences;
-        public void setAudible(boolean value) { audible = value; if (!value) silences++; }
+        public boolean setAudible(boolean value) { audible = value; if (!value) silences++; return true; }
         void write() { CoreTest.check(audible, "PCM write only occurs on an audible output"); writes++; }
     }
     private static void audioGate() {
         AudioGate<FakeOutput> gate = new AudioGate<>();
         FakeOutput first = new FakeOutput(), replacement = new FakeOutput();
-        gate.attach(first);
-        gate.write(first, first::write);
-        CoreTest.check(!first.audible && first.writes == 0, "Audio arriving before focus remains silent");
-        gate.allow(true); gate.write(first, first::write);
+        CoreTest.check(!gate.attach(0, first), "No output attachment without audible permission");
+        gate.write(0, first, first::write);
+        CoreTest.check(!first.audible && first.writes == 0 && gate.grant() == 0, "Audio arriving before focus remains silent");
+        gate.allow(true); long initial = gate.grant();
+        CoreTest.check(initial != 0 && !first.audible && gate.attach(initial, first), "Fresh grant requires worker attachment");
+        gate.allow(true); CoreTest.check(gate.grant() == initial, "Duplicate grant is stable");
+        gate.write(initial, first, first::write);
         CoreTest.check(first.audible && first.writes == 1, "Granted audio focus permits incoming PCM even before video");
-        gate.allow(false); gate.write(first, first::write);
-        CoreTest.check(!first.audible && first.writes == 1 && first.silences >= 2, "Focus revocation silences and drops queued writes");
-        gate.attach(replacement); gate.write(replacement, replacement::write);
-        CoreTest.check(!replacement.audible && replacement.writes == 0, "Recreated output cannot bypass denied focus");
-        gate.allow(true); gate.detach(first); gate.write(first, first::write); gate.write(replacement, replacement::write);
-        CoreTest.check(first.writes == 1 && replacement.writes == 1, "Stale output cannot write or detach its replacement");
-        gate.detach(replacement); gate.write(replacement, replacement::write);
+        gate.allow(false); gate.write(initial, first, first::write);
+        CoreTest.check(!first.audible && first.writes == 1 && gate.grant() == 0, "Focus revocation silences and drops queued writes");
+        gate.allow(true); long fresh = gate.grant();
+        CoreTest.check(fresh != initial && fresh != 0 && !first.audible, "Rapid regrant cannot reactivate detached output");
+        CoreTest.check(!gate.attach(initial, first), "Late old output cannot attach under fresh grant");
+        CoreTest.check(gate.attach(fresh, replacement), "Current generation accepts new output");
+        gate.detach(first); gate.write(initial, replacement, replacement::write); gate.write(initial, first, first::write); gate.write(fresh, replacement, replacement::write);
+        CoreTest.check(first.writes == 1 && replacement.writes == 1, "Stale grant or output cannot write or detach its replacement");
+        gate.detach(replacement); gate.write(fresh, replacement, replacement::write);
         CoreTest.check(!replacement.audible && replacement.writes == 1, "Detach silences before release");
     }
     private static void listeningPolicy() {
         AudioGate<FakeOutput> gate = new AudioGate<>();
-        FakeOutput output = new FakeOutput(); gate.attach(output);
+        final FakeOutput[] output = {new FakeOutput()};
+        gate.attach(0, output[0]);
         final boolean[] grant = {false};
         final int[] mode = {0};
         ListeningPolicy.Focus focus = (listening, talking, beforeChange) -> {
             int next = talking ? 2 : listening ? 1 : 0;
             if (next != mode[0]) {
                 beforeChange.run();
-                CoreTest.check(!output.audible, "PCM silenced before focus change/abandon");
+                CoreTest.check(!output[0].audible, "PCM silenced before focus change/abandon");
                 mode[0] = grant[0] ? next : 0;
             }
             return mode[0] != 0;
         };
         ListeningPolicy.apply(true, false, false, gate::allow, focus);
-        CoreTest.check(!output.audible, "Denied focus keeps requested listening silent");
+        CoreTest.check(gate.grant() == 0 && !output[0].audible, "Denied focus keeps requested listening silent");
         grant[0] = true;
         ListeningPolicy.apply(true, false, false, gate::allow, focus);
-        CoreTest.check(output.audible && mode[0] == 1, "Grant enables listening");
+        long listening = gate.grant();
+        CoreTest.check(listening != 0 && !output[0].audible && mode[0] == 1, "Grant permits only a new output");
+        output[0] = new FakeOutput(); gate.attach(listening, output[0]);
         ListeningPolicy.apply(true, true, true, gate::allow, focus);
-        CoreTest.check(!output.audible && mode[0] == 2, "Mute while Talk still requests exclusive focus");
+        CoreTest.check(!output[0].audible && gate.grant() == 0 && mode[0] == 2, "Mute while Talk still requests exclusive focus");
         ListeningPolicy.apply(true, true, false, gate::allow, focus);
-        CoreTest.check(output.audible && mode[0] == 2, "Duplex only when listening is wanted and focus held");
+        long duplex = gate.grant();
+        CoreTest.check(duplex != 0 && duplex != listening && !output[0].audible && mode[0] == 2, "Duplex only when listening is wanted and focus held; old output stays silent");
+        output[0] = new FakeOutput(); gate.attach(duplex, output[0]);
         ListeningPolicy.apply(true, false, false, gate::allow, focus);
-        CoreTest.check(output.audible && mode[0] == 1, "Talk end restores listening after changing focus");
+        CoreTest.check(gate.grant() != duplex && gate.grant() != 0 && !output[0].audible && mode[0] == 1, "Talk end restores listening under a fresh grant after focus change");
         ListeningPolicy.apply(false, false, false, gate::allow, focus);
-        CoreTest.check(!output.audible && mode[0] == 0, "Mute abandons focus after silencing output");
+        CoreTest.check(gate.grant() == 0 && !output[0].audible && mode[0] == 0, "Mute abandons focus after silencing output");
     }
     private static void packetLoss() throws Exception {
         Protocol.H264 h264 = new Protocol.H264();

@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** RTSPS/TCP receiver. Android MediaCodec decodes H264/H265 and AAC; no external service. */
 final class StreamPlayer implements AutoCloseable {
-    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(boolean socketTimeout); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason, boolean socketTimeout) { failed(socketTimeout); } default void retrying(String reason, long delayMs) {} default void ready(long generation) {} }
+    interface Listener { void status(String message, boolean error); void size(int width, int height); void failed(boolean socketTimeout); default void discovered(List<DiscoveredCamera> cameras, List<String> streams) {} default void decoderFallback() {} default void connectionFailed(String reason, boolean socketTimeout) { failed(socketTimeout); } default void retrying(String reason, long delayMs) {} default void ready(long generation) {} default void audioFailed(long grant) { status(IncomingAudio.UNAVAILABLE, true); } }
     private final Settings settings;
     private final Surface surface;
     private final Listener listener;
@@ -35,6 +35,7 @@ final class StreamPlayer implements AutoCloseable {
         Thread t = new Thread(this::run, "protect-stream"); t.setDaemon(true); worker = t; t.start();
     }
     void setAudible(boolean value) { synchronized (audioGate) { audioGate.allow(value && !closed.get()); } }
+    boolean audioCurrent(long grant) { return !closed.get() && audioGate.current(grant); }
     boolean isReady(long generation) { return !closed.get() && readiness.matches(generation); }
     private void run() {
         RetryPolicy retries = new RetryPolicy();
@@ -121,8 +122,12 @@ final class StreamPlayer implements AutoCloseable {
         listener.status("Connected — " + videoLabel + " video" + (hasAudio ? " / AAC listening" : " (listening unavailable)"), false);
         long keepalive = System.nanoTime(); lastVideoFrame = keepalive;
         while (!closed.get()) {
+            // Bind an entire acquired packet to the listening permission that
+            // existed before its potentially blocking read. Never replay a known
+            // old packet under a new grant (TCP buffering can still affect age).
+            long packetGrant = audioGate.grant();
             Protocol.Message message = Protocol.read(in);
-            if (message.channel >= 0) packet(message);
+            if (message.channel >= 0) packet(message, packetGrant);
             else if (message.status < 200 || message.status >= 300) throw new Protocol.RtspStatusException(message.status);
             long now = System.nanoTime();
             if (now - keepalive > 15_000_000_000L) { send("GET_PARAMETER", base, ""); keepalive = now; }
@@ -168,14 +173,14 @@ final class StreamPlayer implements AutoCloseable {
             if (m.status < 200 || m.status >= 300) throw new Protocol.RtspStatusException(m.status); return m;
         } throw new IOException("RTSP response not received");
     }
-    private void packet(Protocol.Message message) throws Exception {
+    private void packet(Protocol.Message message, long packetGrant) throws Exception {
         Decoder decoder = decoders.get(message.channel); if (decoder == null) return;
         Protocol.Rtp p = new Protocol.Rtp(message.body);
         if (p.payloadType != decoder.track.payload) return;
         if (decoder.video) {
             byte[] frame = "H265".equals(decoder.track.codec) ? h265.accept(p) : h264.accept(p);
             if (frame != null && !closed.get()) decoder.videoDecoder.input(frame, p.timestamp);
-        } else Protocol.aac(p, decoder);
+        } else decoder.incomingAudio.packet(p, packetGrant);
     }
     public void close() {
         closed.set(true); readiness.invalidate(); setAudible(false);
@@ -186,19 +191,25 @@ final class StreamPlayer implements AutoCloseable {
     /** The gate serializes these operations with nonblocking writes and focus changes. */
     private static final class PcmOutput implements AudioGate.Output, AutoCloseable {
         private AudioTrack track;
-        private boolean playing;
+        private boolean playing, acceptedPcm;
         PcmOutput(AudioTrack track) { this.track = track; }
-        public void setAudible(boolean value) {
-            if (track == null) return;
+        public boolean setAudible(boolean value) {
+            if (track == null) return false;
             try {
                 if (track.setVolume(value ? 1f : 0f) != AudioTrack.SUCCESS)
                     throw new IllegalStateException("Audio volume unavailable");
                 if (value && !playing) { track.play(); playing = true; }
                 else if (!value && playing) { track.pause(); track.flush(); playing = false; }
-            } catch (RuntimeException e) { close(); } // Fail silent if the output is no longer usable.
+                return true;
+            } catch (RuntimeException e) { close(); return false; } // Fail silent if the output is no longer usable.
         }
         void write(ByteBuffer pcm, int size) {
-            if (track != null && playing) track.write(pcm, size, AudioTrack.WRITE_NON_BLOCKING);
+            if (track == null || !playing) return;
+            int written = track.write(pcm, size, AudioTrack.WRITE_NON_BLOCKING);
+            if (written < 0) throw new IllegalStateException("Audio output unavailable");
+            // Single per-output fact for the synthetic fixture: accepted PCM,
+            // not audible sound or a physical playback timestamp.
+            if (written > 0) acceptedPcm = true;
         }
         public void close() {
             AudioTrack old = track; track = null; playing = false;
@@ -207,55 +218,77 @@ final class StreamPlayer implements AutoCloseable {
             try { old.release(); } catch (RuntimeException ignored) {}
         }
     }
-    private final class Decoder implements AutoCloseable, Protocol.AacUnitConsumer {
+    private final class Decoder implements AutoCloseable {
         final Sdp.Track track; final boolean video;
-        MediaCodec codec; PcmOutput audio; VideoDecoder videoDecoder;
-        private final MediaCodec.BufferInfo audioInfo;
-        long epoch = -1; boolean started;
+        VideoDecoder videoDecoder;
+        final IncomingAudio incomingAudio;
         Decoder(Sdp.Track track, boolean video) throws Exception {
             this.track = track; this.video = video;
-            audioInfo = video ? null : new MediaCodec.BufferInfo();
+            if (video) {
+                incomingAudio = null;
+                videoDecoder = new VideoDecoder(track, surface, new Listener() {
+                    public void status(String message, boolean error) { listener.status(message, error); }
+                    public void size(int width, int height) { listener.size(width, height); }
+                    public void failed(boolean socketTimeout) { listener.failed(socketTimeout); }
+                    public void decoderFallback() { onDecoderTransition(); }
+                }, closed, StreamPlayer.this::onVideoFrame);
+            } else {
+                // Validate even when muted; no codec or AudioTrack is allocated yet.
+                if (track.channels < 1 || track.channels > 2 || track.rate < 8000 || track.rate > 96000
+                        || !"13".equals(track.fmtp.get("sizelength")) || !"3".equals(track.fmtp.get("indexlength"))
+                        || !"3".equals(track.fmtp.get("indexdeltalength"))) throw new IOException("Unsupported AAC stream parameters");
+                byte[] config = Sdp.hex(track.fmtp.get("config"));
+                if ((config[0] & 255) >>> 3 != 2) throw new IOException("Listening requires AAC-LC audio");
+                incomingAudio = new IncomingAudio(audioGate, closed::get, grant -> new AacDecoder(track, config, grant),
+                    listener::audioFailed);
+            }
+        }
+        public void close() {
+            if (incomingAudio != null) incomingAudio.close();
+            if (videoDecoder != null) { videoDecoder.close(); videoDecoder = null; }
+        }
+    }
+    /** One actual AAC codec per audible grant, never restarted after a denial. */
+    private final class AacDecoder implements IncomingAudio.Session {
+        final Sdp.Track track;
+        final long grant;
+        final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        MediaCodec codec; PcmOutput audio;
+        long epoch = -1; boolean started;
+        AacDecoder(Sdp.Track track, byte[] config, long grant) throws Exception {
+            this.track = track; this.grant = grant;
             try {
-                MediaFormat format;
-                if (video) {
-                    videoDecoder = new VideoDecoder(track, surface, new Listener() {
-                        public void status(String message, boolean error) { listener.status(message, error); }
-                        public void size(int width, int height) { listener.size(width, height); }
-                        public void failed(boolean socketTimeout) { listener.failed(socketTimeout); }
-                        public void decoderFallback() { onDecoderTransition(); }
-                    }, closed, StreamPlayer.this::onVideoFrame);
-                    return;
-                } else {
-                    if (track.channels < 1 || track.channels > 2 || track.rate < 8000 || track.rate > 96000
-                            || !"13".equals(track.fmtp.get("sizelength")) || !"3".equals(track.fmtp.get("indexlength"))
-                            || !"3".equals(track.fmtp.get("indexdeltalength"))) throw new IOException("Unsupported AAC stream parameters");
-                    byte[] config = Sdp.hex(track.fmtp.get("config"));
-                    if ((config[0] & 255) >>> 3 != 2) throw new IOException("Listening requires AAC-LC audio");
-                    format = MediaFormat.createAudioFormat("audio/mp4a-latm", track.rate, track.channels);
-                    format.setByteBuffer("csd-0", ByteBuffer.wrap(config)); format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536);
-                }
+                MediaFormat format = MediaFormat.createAudioFormat("audio/mp4a-latm", track.rate, track.channels);
+                // A fresh format/CSD buffer for every grant; no old codec queues.
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(config.clone())); format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536);
+                if (!current()) return;
                 codec = MediaCodec.createDecoderByType("audio/mp4a-latm");
-                codec.configure(format, null, null, 0); codec.start(); started = true;
+                if (!current()) return;
+                codec.configure(format, null, null, 0);
+                if (!current()) return;
+                codec.start(); started = true;
             } catch (Exception e) { close(); throw e; }
         }
-        public void inputAudio(byte[] data, int offset, int length, long timestamp) throws Exception {
-            if (closed.get()) return;
-            drainAudio();
+        private boolean current() { return !closed.get() && audioGate.current(grant); }
+        public void input(byte[] data, int offset, int length, long timestamp) throws Exception {
+            if (!current()) return;
+            drain();
+            if (!current()) return;
             int index = codec.dequeueInputBuffer(10000);
-            if (index < 0) return; // Drop rather than build latency without bounds.
+            if (index < 0 || !current()) return; // If stale, this codec is retired, never reused.
             ByteBuffer buffer = codec.getInputBuffer(index);
             if (buffer == null || length > buffer.capacity()) throw new IOException("Encoded frame exceeds decoder input capacity");
             buffer.clear(); buffer.put(data, offset, length);
             if (epoch < 0) epoch = timestamp;
+            if (!current()) return;
             codec.queueInputBuffer(index, 0, length, ((timestamp - epoch) & 0xffffffffL) * 1000000L / track.rate, 0);
-            drainAudio();
+            drain();
         }
-        private void drainAudio() throws Exception {
-            MediaCodec.BufferInfo info = audioInfo;
-            for (;;) {
+        private void drain() throws Exception {
+            while (current()) {
                 int index = codec.dequeueOutputBuffer(info, 0);
                 if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break;
-                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && current()) {
                     MediaFormat format = codec.getOutputFormat();
                     releaseAudio();
                     int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE), count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
@@ -265,17 +298,20 @@ final class StreamPlayer implements AutoCloseable {
                     int mask = count == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                     int minimum = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
                     if (minimum <= 0) throw new IOException("Audio output configuration unavailable");
+                    if (!current()) return;
                     audio = new PcmOutput(new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                         .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                         .setBufferSizeInBytes(Math.max(minimum, rate * count / 5)).setTransferMode(AudioTrack.MODE_STREAM).build());
-                    audioGate.attach(audio);
+                    if (!current() || !audioGate.attach(grant, audio)) {
+                        releaseAudio(); if (current()) throw new IOException("Audio output unavailable"); return;
+                    }
                 } else if (index >= 0) {
                     try {
                         if (audio != null && info.size > 0) {
                             ByteBuffer pcm = codec.getOutputBuffer(index); PcmOutput target = audio;
                             if (pcm != null) {
                                 pcm.position(info.offset); pcm.limit(info.offset + info.size);
-                                audioGate.write(target, () -> { if (!closed.get()) target.write(pcm, info.size); });
+                                audioGate.write(grant, target, () -> { if (!closed.get()) target.write(pcm, info.size); });
                             }
                         }
                     } finally { codec.releaseOutputBuffer(index, false); }
@@ -287,12 +323,11 @@ final class StreamPlayer implements AutoCloseable {
             if (previous != null) { audioGate.detach(previous); previous.close(); }
         }
         public void close() {
-            if (videoDecoder != null) { videoDecoder.close(); videoDecoder = null; }
+            releaseAudio(); // Silence/detach before any potentially blocking codec teardown.
             if (codec != null) {
                 try { if (started) codec.stop(); } catch (RuntimeException ignored) {}
                 try { codec.release(); } catch (RuntimeException ignored) {} codec = null;
             }
-            releaseAudio();
         }
     }
 }
