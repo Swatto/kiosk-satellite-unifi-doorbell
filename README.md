@@ -75,9 +75,10 @@ or a change of installation source.
 
 Before changing sources:
 
-- Record non-secret preferences, actual HA entity IDs, drawer shortcuts and
-  automations; keep the API key securely available or plan to create a new
-  revocable key. Kiosk configuration export does not include plugin settings.
+- Record non-secret preferences, actual HA entity IDs, Quick Controls (or
+  older drawer) shortcuts and automations; keep the API key securely available
+  or plan to create a new revocable key. Kiosk configuration export does not
+  include plugin settings.
 - Keep the exact previous known-good ZIP and checksum (including the original
   plugin if that is your rollback), and ensure you know how to restore it.
   Confirm stream TLS trust; independently verify the RTSPS certificate pin
@@ -196,9 +197,13 @@ Setup, opening video and Talk never operate the lock.
 ## Open when the doorbell rings
 
 In Kiosk Satellite, open the **Open Protect doorbell** action options. Enable
-**Show in kiosk drawer** and/or **Expose to Home Assistant**, then Save. These
-are host-owned choices and are not enabled by the plugin. Home Assistant exposure
-requires Kiosk Satellite's ESPHome/native entities support.
+**Show in Quick Controls** (2026.12.28 and newer) or **Show in kiosk drawer**
+(older hosts), and/or **Expose to Home Assistant**, then Save. These are
+host-owned choices and are not enabled by the plugin. Home Assistant exposure
+requires Kiosk Satellite's ESPHome/native entities support. See the
+[Quick Controls change in Kiosk Satellite 2026.12.28](https://github.com/jxlarrea/kiosk-satellite/releases/tag/2026.12.28).
+For host-version-specific rendering issues and optional comparisons, see
+[host-specific diagnostics](docs/validation.md#host-specific-diagnostics).
 
 In Home Assistant, create an automation for the real doorbell press event and
 call `button.press` on that satellite's exposed plugin Open button. Use the

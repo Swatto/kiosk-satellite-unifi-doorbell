@@ -58,9 +58,10 @@ No physical Echo hardware, network shaping, speech, or real HA is involved.
 Allow around 10–15 minutes of active testing plus configuration or network
 recovery time. This is a first check, not the full stable-release gate below.
 
-- Record actual kiosk/KS/Android ROM and Protect/camera versions, selected codec
-  and quality. Keep the previous known-good package/settings and a separately
-  verified RTSPS identity before any uninstall; follow the
+- Record actual device model, installed Kiosk Satellite app version, Android
+  version/ROM, Protect/camera versions, selected codec and quality. Keep the
+  previous known-good package/settings and a separately verified RTSPS identity
+  before any uninstall; follow the
   [migration and rollback steps](../README.md#migration-and-rollback).
   Leave the lock setting blank. Do not update either baseline during comparison.
 - Open the viewer three times per version under the same stream and conditions.
@@ -72,9 +73,48 @@ recovery time. This is a first check, not the full stable-release gate below.
   stop, mute, audio focus, background, duration limit and network/reconnect
   behavior; no microphone must restart automatically. Do not record speech.
 - CPU/RAM observations or local metrics may be useful but are optional and
-  remain local. Do not export reports or touch a physical lock. Stop/revert
-  on privacy, playback or stability failures; use the full checklist before
+  remain local. See [host-specific diagnostics](#host-specific-diagnostics)
+  if the screen is blank, playback stutters or CPU readings look implausible.
+  Do not export reports or touch a physical lock. Stop/revert on privacy,
+  playback or stability failures; use the full checklist before
   declaring a stable release.
+
+## Host-specific diagnostics
+
+No extra test is required in the quick pilot. If a symptom warrants investigation,
+check the installed host version first; these upstream changes are not measured
+improvements to this plugin or proof of the installed ROM:
+
+- [2026.10.36](https://github.com/jxlarrea/kiosk-satellite/releases/tag/2026.10.36)
+  corrected CPU usage reporting on Echo Show 8 with LineageOS. Older readings
+  may be two to three times too high; do not compare across that measurement change.
+- [2026.12.8](https://github.com/jxlarrea/kiosk-satellite/releases/tag/2026.12.8)
+  fixed a default-layer plugin overlay hidden under the native dashboard in
+  Compass ([doorbell issue #1772](https://github.com/jxlarrea/kiosk-satellite/issues/1772),
+  reported on Echo Show 8 Gen 2). A decoder-ready sensor alone does not establish
+  visibility. On an affected older host, distinguish this from a stream failure.
+- [2026.11.5](https://github.com/jxlarrea/kiosk-satellite/releases/tag/2026.11.5)
+  added `render.hybrid_plugin_overlays` for Android 10+, off by default. It moves
+  the outer overlay into the native Android view tree, bypassing Flutter's
+  texture for that overlay. It does not change this plugin's video decoder,
+  inner TextureView or stream. This is a separate, optional A/B only if the
+  baseline shows stutter or freezing: obtain the owner's approval before any
+  host configuration change, note the existing value, keep the same device,
+  host/ROM, dashboard, codec, quality and network, compare three opens (time to
+  first physically visible image, steady playback, optional CPU/PSS), and check
+  Close/Back, controls, screensaver and normal dashboard restoration. Revert to
+  the exact previous value and confirm normal behavior; stop on privacy,
+  rendering or stability failure. Do not export/import a full settings snapshot
+  or share configuration containing secrets. If the setting cannot be changed
+  and restored safely in isolation, skip the comparison.
+
+Do not update the host or ROM as part of the baseline or this A/B. The shared
+microphone introduced in [2026.12.28](https://github.com/jxlarrea/kiosk-satellite/releases/tag/2026.12.28)
+and KS-AEC voice cleanup in [2026.12.41](https://github.com/jxlarrea/kiosk-satellite/releases/tag/2026.12.41)
+are potential later improvements, not a feature or a measured gain in this pilot.
+The [shared microphone contract](https://github.com/jxlarrea/kiosk-satellite-plugins/blob/main/docs/microphone.md)
+uses 16 kHz PCM and can resume delivery after host pauses; codec compatibility,
+latency and explicit-stop privacy would need separate validation before adoption.
 
 ## Real installation pilot (required before a stable release)
 
