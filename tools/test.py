@@ -66,8 +66,9 @@ assert 'status.setVisibility(GONE)' in viewer_source and 'if (!disposed && error
 assert 'doorLock.setVisibility(' in viewer_source and 'lockState' in viewer_source
 assert next(s for s in manifest['settings'] if s['key'] == 'controls')['default'] == 'Top'
 assert next(s for s in manifest['settings'] if s['key'] == 'sizing')['default'] == 'Stretch'
-assert next(s for s in manifest['settings'] if s['key'] == 'lockEntity')['type'] == 'entity'
-assert next(s for s in manifest['settings'] if s['key'] == 'lockEntity')['domain'] == 'lock'
+lock_field = next(s for s in manifest['settings'] if s['key'] == 'lockEntity')
+assert lock_field['type'] == 'entity' and lock_field['default'] == ''
+assert lock_field.get('domains') == ['lock'] and 'domain' not in lock_field, 'Use the documented host picker domain filter'
 assert set(manifest['capabilities']) == {'overlay', 'host.read', 'ha', 'entities'}
 fields = {s['key']: s for s in manifest['settings']}
 assert fields['connectionState']['default'] == 'unvalidated'
