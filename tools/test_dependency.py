@@ -9,14 +9,14 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPRedirectHandler
 
-JSON_NAME = 'json-20250517.jar'
-JSON_URL = 'https://repo.maven.apache.org/maven2/org/json/json/20250517/' + JSON_NAME
-# SHA-256 computed from a fresh official HTTPS JAR, byte-identical to the
-# previously verified cache and consistent with official Maven SHA-1
-# d67181bbd819ccceb929b580a4e2fcb0c8b17cd8 (no SHA-256 sidecar available).
+JSON_NAME = 'json-20261213.jar'
+JSON_URL = 'https://repo.maven.apache.org/maven2/org/json/json/20261213/' + JSON_NAME
+# SHA-256 and size computed from the official HTTPS JAR and verified against
+# the Maven Central SHA-256 sidecar (SHA-1: 58c5eea0868da905c06efbef6ed2ad6cdfbd5b45).
+# 20260719 and later fix CVE-2026-59171 in this test-only dependency.
 # If updating the pin, update CI's exact-digest cache key as well.
-JSON_SIZE = 82710
-JSON_SHA256 = '3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796'
+JSON_SIZE = 91160
+JSON_SHA256 = 'a7c05b8479650a14f0cd84efc117682b942d911306960c078f4c4d2cfec31a5c'
 
 
 class NoRedirect(HTTPRedirectHandler):

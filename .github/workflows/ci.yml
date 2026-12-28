@@ -17,9 +17,9 @@ jobs:
       - name: Cache pinned JVM test dependency
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: build/tests/json-20250517.jar
+          path: build/tests/json-20261213.jar
           # Exact artifact digest; no restore-key fallback. test.py re-verifies bytes.
-          key: test-json-sha256-3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796
+          key: test-json-sha256-a7c05b8479650a14f0cd84efc117682b942d911306960c078f4c4d2cfec31a5c
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
