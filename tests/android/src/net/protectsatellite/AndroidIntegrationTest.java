@@ -119,13 +119,15 @@ public final class AndroidIntegrationTest extends Instrumentation {
         config.put("streamCertificatePin", "rtsps://127.0.0.1:" + args.getString("streamPort") + " " + args.getString("streamPin"));
         config.put("apiKey", "fixture-only-key"); config.put("cameraId", "fixture");
         config.put("metricsEnabled", true); config.put("talkEnabled", true); config.put("talkMicSource", Settings.TALK_RAW); config.put("startMuted", true); config.put("autoClose", "Off");
-        plugin = new ProtectPlugin(); plugin.start(host, config);
+        plugin = new ProtectPlugin(); host.saveSettings(config); plugin.start(host, config);
         check(!host.reading("viewer_open") && !host.reading("stream_ready"), "Initially closed");
         await("Initial metrics snapshot", () -> host.metric("metrics_uptime_s") >= 0, 5000);
         check(host.metric("metrics_schema") == 1 && host.metric("playback_attempts") == 0, "Known zero metrics at session start");
 
         show(); Host.Request first = host.latest;
         check(first != null && host.reading("viewer_open") && !host.reading("stream_ready"), "Pending overlay opens logically");
+        plugin.configure(host.settingsSnapshot());
+        check(host.latest == first && host.reading("viewer_open"), "Unchanged configuration preserves pending overlay");
         show(); check(host.latest == first, "Duplicate show does not replace pending overlay");
         refreshMetrics();
         check(host.metric("playback_attempts") == 1 && host.metric("playback_ready") == 0, "One startup attempt without video");
@@ -139,6 +141,10 @@ public final class AndroidIntegrationTest extends Instrumentation {
 
         phase("a");
         await("Synthetic H264 decoded by Android", () -> host.reading("stream_ready") && talkEnabled(), 15000);
+        int playsBeforeConfigure = counter(0);
+        plugin.configure(host.settingsSnapshot());
+        check(host.latest == first && host.reading("stream_ready") && player() == firstPlayer && counter(0) == playsBeforeConfigure,
+            "Unchanged configuration preserves a decoded stream and its transport");
         show(); check(host.latest == first, "Duplicate show does not replace a running stream");
         refreshMetrics();
         check(host.metric("playback_ready") == 1 && host.metric("playback_ready_ms_sum") > 0 && host.metric("playback_attempts") == 1, "First decoded frame measured exactly once");
@@ -387,8 +393,10 @@ public final class AndroidIntegrationTest extends Instrumentation {
         @Override public void publishBinarySensor(String key, String name, String deviceClass, Boolean value) { readings.put(key, value); }
         boolean reading(String key) { return Boolean.TRUE.equals(readings.get(key)); }
         @Override public void status(String message, boolean error) { status = message; }
-        @Override public void saveSettings(Map<String, Object> values) {}
-        @Override public void updateSettings(Map<String, Object> values) {}
+        private final Map<String, Object> settings = new HashMap<>();
+        synchronized Map<String, Object> settingsSnapshot() { return new HashMap<>(settings); }
+        @Override public synchronized void saveSettings(Map<String, Object> values) { settings.clear(); settings.putAll(values); }
+        @Override public synchronized void updateSettings(Map<String, Object> values) { settings.putAll(values); }
         @Override public void setSettingChoices(String key, String[] ids, String[] labels) {}
         @Override public void showWindow(String title, String message, String button) {}
         @Override public void hideWindow() {}

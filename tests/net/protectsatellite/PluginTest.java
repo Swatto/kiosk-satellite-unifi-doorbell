@@ -55,6 +55,8 @@ final class PluginTest {
             CoreTest.rejects(() -> plugin.execute("diagnose", Collections.emptyMap()), "Removed diagnostic command cannot run");
             OverlaySpec setup = h.overlay;
             String setupKey = h.overlayKey;
+            plugin.configure(new HashMap<>(config));
+            CoreTest.check(h.overlay == setup && setupKey.equals(h.overlayKey), "Unchanged configuration preserves pending native setup");
             plugin.execute("show", Collections.emptyMap());
             CoreTest.check(h.metric("playback_attempts") == 0, "Setup and show during setup do not count as playback");
             CoreTest.check(h.overlay == setup, "External show does not replace active setup");
@@ -65,6 +67,9 @@ final class PluginTest {
             CoreTest.check(Boolean.TRUE.equals(h.readings.get("viewer_open")) && Boolean.FALSE.equals(h.readings.get("stream_ready")), "Viewer intent is published before first video frame");
             OverlaySpec first = h.overlay;
             String firstKey = h.overlayKey;
+            plugin.configure(new HashMap<>(config));
+            CoreTest.check(h.overlay == first && firstKey.equals(h.overlayKey) && Boolean.TRUE.equals(h.readings.get("viewer_open")),
+                "Unchanged configuration preserves pending camera and viewer intent");
             plugin.execute("show", Collections.emptyMap());
             CoreTest.check(h.overlay == first, "Duplicate show preserves pending or active overlay");
             CoreTest.check(h.metric("playback_attempts") == 0, "Logical show does not publish an event timestamp");
@@ -85,7 +90,10 @@ final class PluginTest {
             java.lang.reflect.Field lifecycle = ProtectPlugin.class.getDeclaredField("overlays"); lifecycle.setAccessible(true);
             OverlayLifecycle state = (OverlayLifecycle) lifecycle.get(plugin);
             OverlayLifecycle.Request second = state.current(); Object fakeView = new Object();
-            CoreTest.check(state.created(second, fakeView) && state.destroyed(second, fakeView), "Simulate native teardown before Back event delivery");
+            CoreTest.check(state.created(second, fakeView), "Simulate native view creation");
+            plugin.configure(new HashMap<>(config));
+            CoreTest.check(state.owns(second, fakeView) && secondKey.equals(h.overlayKey), "Unchanged configuration preserves created overlay ownership");
+            CoreTest.check(state.destroyed(second, fakeView), "Simulate native teardown before Back event delivery");
             plugin.execute("show", Collections.emptyMap());
             String thirdKey = h.overlayKey;
             CoreTest.check(!thirdKey.equals(secondKey), "Show after native destroy must request a new overlay");
@@ -116,6 +124,9 @@ final class PluginTest {
                 throw new AssertionError("Learned destination save lost unrelated settings"); checks++;
             if (h.saved.values().stream().anyMatch(v -> String.valueOf(v).startsWith("rtp://") || String.valueOf(v).startsWith("udp://")))
                 throw new AssertionError("Must not save session URLs"); checks++;
+            String persistedViewer = h.overlayKey;
+            plugin.configure(new HashMap<>(h.saved));
+            CoreTest.check(persistedViewer.equals(h.overlayKey) && Boolean.TRUE.equals(h.readings.get("viewer_open")), "Echo of saved hidden Talk address preserves viewer");
             plugin.execute("hide", Collections.emptyMap());
             if (h.overlay != null) throw new AssertionError("Closing should remove camera overlay"); checks++;
             CoreTest.check(Boolean.FALSE.equals(h.readings.get("viewer_open")) && Boolean.FALSE.equals(h.readings.get("stream_ready")), "Hide clears both readings");
@@ -162,6 +173,40 @@ final class PluginTest {
                     throw new AssertionError("Startup must not test or change settings"); checks++;
             } finally { again.stop(); }
         } finally { plugin.stop(); }
+        remoteNoop(connection);
         return checks;
+    }
+
+    private static void remoteNoop(Map<String, Object> connection) throws Exception {
+        final java.util.concurrent.atomic.AtomicReference<String> overlayKey = new java.util.concurrent.atomic.AtomicReference<>();
+        RemoteSetupTest.Host host = new RemoteSetupTest.Host() {
+            @Override public void status(String message, boolean error) {}
+            @Override public void showOverlay(String key, OverlaySpec spec, OverlayFactory factory) { overlayKey.set(key); }
+            @Override public void hideOverlay(String key) { overlayKey.compareAndSet(key, null); }
+        };
+        host.stored.putAll(connection); host.stored.put("certificatePin", ""); host.stored.put("certificatePinConsole", "");
+        ProtectPlugin plugin = new ProtectPlugin(); plugin.start(host, new HashMap<>(host.stored));
+        try {
+            plugin.execute("show", Collections.emptyMap()); String viewer = overlayKey.get();
+            plugin.onEvent("settings.button", Map.of("id", "validateConnection", "run", "noop-remote"));
+            RemoteSetupTest.waitFor(() -> "noop-remote".equals(host.confirmation));
+            CoreTest.check(host.details.startsWith("SHA-256: " + connection.get("certificatePin")), "Expected localhost fixture fingerprint only");
+            plugin.configure(new HashMap<>(host.stored));
+            CoreTest.check("running".equals(host.states.get("noop-remote")) && viewer.equals(overlayKey.get()), "Duplicate configure preserves pending certificate confirmation and viewer");
+            plugin.onEvent("settings.confirm", Map.of("run", "noop-remote", "accepted", true));
+            RemoteSetupTest.waitFor(() -> "success".equals(host.states.get("noop-remote")));
+            CoreTest.check("validated".equals(host.stored.get("connectionState")), "Remote setup validates through localhost fixture");
+            // Simulate persistence before the adapter's independent validation status
+            // reconciles. A complete host echo of those values still needs configured().
+            java.lang.reflect.Method save = ProtectPlugin.class.getDeclaredMethod("saveRemote", Settings.class, Map.class); save.setAccessible(true);
+            CoreTest.check(Boolean.TRUE.equals(save.invoke(plugin, new Settings(host.stored), Map.of("connectionState", "unvalidated"))), "Hidden setup status persistence");
+            plugin.configure(new HashMap<>(host.stored));
+            CoreTest.check("validated".equals(host.stored.get("connectionState")) && viewer.equals(overlayKey.get()), "No-op configure still reconciles remote validation without replacing viewer");
+            Map<String, Object> changed = new HashMap<>(host.stored); changed.put("quality", "high");
+            plugin.configure(changed);
+            CoreTest.check(overlayKey.get() == null, "Actual quality change still closes the old viewer");
+            changed.put("apiKey", "changed-fixture-key"); plugin.configure(changed);
+            CoreTest.check("unvalidated".equals(host.stored.get("connectionState")) && host.ids.get("cameraId").isEmpty(), "Credential change still invalidates remote discovery");
+        } finally { plugin.stop(); }
     }
 }
