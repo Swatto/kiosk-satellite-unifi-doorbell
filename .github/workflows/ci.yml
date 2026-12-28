@@ -24,6 +24,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          check-latest: true
+          verify-signature: true
+      - name: Show installed JDK version
+        run: java -version && javac -version
       - uses: android-actions/setup-android@v4
       - name: Install Android build tools
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
@@ -49,6 +53,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          check-latest: true
+          verify-signature: true
+      - name: Show installed JDK version
+        run: java -version && javac -version
       - uses: android-actions/setup-android@v4
       - name: Install emulator, tools and synthetic-media encoder
         run: |

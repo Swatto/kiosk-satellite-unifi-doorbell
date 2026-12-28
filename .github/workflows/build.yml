@@ -25,6 +25,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          check-latest: true
+          verify-signature: true
+      - name: Show installed JDK version
+        run: java -version && javac -version
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
       - name: Install Android build tools
