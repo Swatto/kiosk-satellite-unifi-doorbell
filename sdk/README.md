@@ -19,7 +19,7 @@ The release ZIP contains the plugin's DEX, manifest and Apache-2.0 license.
 The SDK JAR, SDK implementations, build utilities and automated tests are not
 bundled. Kiosk Satellite supplies the host classes at runtime.
 
-The test runner downloads JSON.org `org.json:json:20250517` from Maven Central
+The test runner downloads JSON.org `org.json:json:20261213` from Maven Central
 for JVM tests only. Android supplies `org.json` at runtime; the downloaded JAR
 is not part of a plugin release.
 
