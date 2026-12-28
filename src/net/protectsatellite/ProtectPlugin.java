@@ -35,7 +35,19 @@ public final class ProtectPlugin implements KioskPlugin {
     }
     public synchronized void configure(Map<String, Object> values) {
         Map<String, Object> next = TalkbackAddress.changedSelection(values, settings);
-        Settings candidate = new Settings(next); hide();
+        Settings candidate = new Settings(next);
+        boolean unchanged;
+        synchronized (configLock) {
+            // Require an exact validated snapshot, including hidden settings, and
+            // never suppress the persistence of a selection-clearing patch.
+            unchanged = next.equals(this.values) && next.equals(values);
+        }
+        if (unchanged) {
+            // The remote adapter tracks validation/choices independently of values.
+            remoteSetup.configured(next);
+            return;
+        }
+        hide();
         synchronized (configLock) { settings = candidate; this.values = next; configRevision++; if (!next.equals(values) && host != null) SettingsSave.apply(host, values, next); }
         updateMetrics(candidate.metricsEnabled);
         remoteSetup.configured(next);
